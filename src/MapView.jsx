@@ -1,54 +1,50 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   MapContainer,
   TileLayer,
   Marker,
   Popup,
   ZoomControl,
-  useMap,
+  Circle,
 } from "react-leaflet";
 import MarkerClusterGroup from "react-leaflet-cluster";
 import L from "leaflet";
-import Papa from "papaparse";
 
 import {
   collection,
-  addDoc,
+  doc,
   getDocs,
   query as fsQuery,
+  serverTimestamp,
+  setDoc,
   where,
 } from "firebase/firestore";
-import { db } from "./firebase";
+import { getDownloadURL, ref, uploadBytes } from "firebase/storage";
+import { db, storage } from "./firebase";
 
 import "leaflet/dist/leaflet.css";
 import "leaflet.markercluster/dist/MarkerCluster.css";
 import "leaflet.markercluster/dist/MarkerCluster.Default.css";
 
+const HELLASVEG_WEBSITE = "https://www.hellasveg.gr";
+const LS_PHOTOS_KEY = "veggieMap_userPhotos_v1";
+
 /* -----------------------------
    Helpers
 ----------------------------- */
 
-function normHeader(s) {
-  return String(s || "")
-    .toLowerCase()
-    .trim()
-    .replace(/\uFEFF/g, "")
-    .replace(/[\s_-]+/g, " ")
-    .replace(/[^\w\s%]/g, "")
-    .trim();
-}
-
-function pickField(row, headerMap, candidates) {
-  for (const c of candidates) {
-    const key = headerMap[c];
-    if (key && row[key] != null && String(row[key]).trim() !== "") return row[key];
-  }
-  return "";
-}
-
 function toNumber(x) {
   const n = Number(String(x ?? "").trim());
   return Number.isFinite(n) ? n : null;
+}
+
+function cleanImportedUrl(raw) {
+  return String(raw || "")
+    .replace(/\uFEFF/g, "")
+    .replace(/[\u200B-\u200D\uFEFF]/g, "")
+    .replace(/^['"]+|['"]+$/g, "")
+    .replace(/\r?\n|\r/g, "")
+    .trim();
 }
 
 function driveToDirect(url) {
@@ -93,58 +89,268 @@ function dropboxToDirect(url) {
 }
 
 function normalizeMediaUrl(raw) {
-  const s = String(raw || "").trim();
+  const s = cleanImportedUrl(raw);
   if (!s) return "";
-
   if (/^(data:|blob:)/i.test(s)) return s;
   if (s.startsWith("//")) return `https:${s}`;
 
   if (/^https?:\/\//i.test(s)) {
-    const fixedDrive = driveToDirect(s);
-    const fixedDropbox = dropboxToDirect(fixedDrive);
-    return fixedDropbox;
+    return dropboxToDirect(driveToDirect(s));
   }
 
   if (s.startsWith("www.")) {
-    const url = `https://${s}`;
-    return dropboxToDirect(driveToDirect(url));
+    return dropboxToDirect(driveToDirect(`https://${s}`));
   }
 
-  const url = `https://${s}`;
-  return dropboxToDirect(driveToDirect(url));
+  return dropboxToDirect(driveToDirect(`https://${s}`));
 }
 
 function normalizeUrl(raw) {
-  const s = String(raw || "").trim();
+  const s = cleanImportedUrl(raw);
   if (!s) return "";
   if (/^https?:\/\//i.test(s)) return s;
   if (s.startsWith("www.")) return `https://${s}`;
   return `https://${s}`;
 }
 
-function labelForCategory(category) {
-  const cat = String(category || "").toLowerCase().trim();
-  if (cat.includes("veggie")) return "VE";
-  if (cat.includes("vegan")) return "VF";
+function getPhotoRaw(data) {
+  const candidates = [
+    data.photoUrl,
+    data.photoURL,
+    data.photo,
+    data.Photo,
+    data["Photo"],
+    data["Photo URL"],
+    data["photo URL"],
+    data["photo url"],
+    data["Photo Url"],
+    data["PHOTO URL"],
+    data["Photo Link"],
+    data["photo link"],
+    data["Photo link"],
+    data["PHOTO LINK"],
+    data.photos,
+    data.Photos,
+    data.image,
+    data.Image,
+    data.imageUrl,
+    data.imageURL,
+    data["Image URL"],
+    data["image url"],
+    data["Image Url"],
+    data["Cover Photo"],
+    data["cover photo"],
+    data["Cover photo"],
+  ];
+
+  for (const value of candidates) {
+    if (!value) continue;
+
+    if (typeof value === "string") return value;
+
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (typeof item === "string" && cleanImportedUrl(item)) return item;
+
+        if (item && typeof item === "object") {
+          const nested =
+            item.url ||
+            item.src ||
+            item.link ||
+            item.photoUrl ||
+            item.photo ||
+            item.downloadURL ||
+            item.downloadUrl ||
+            item.value ||
+            "";
+
+          if (typeof nested === "string" && cleanImportedUrl(nested)) {
+            return nested;
+          }
+        }
+      }
+    }
+
+    if (value && typeof value === "object") {
+      const nested =
+        value.url ||
+        value.src ||
+        value.link ||
+        value.photoUrl ||
+        value.photo ||
+        value.downloadURL ||
+        value.downloadUrl ||
+        value.value ||
+        "";
+
+      if (typeof nested === "string" && cleanImportedUrl(nested)) {
+        return nested;
+      }
+    }
+  }
+
   return "";
 }
 
+function labelForCategory(category) {
+  const cat = String(category || "").toLowerCase().trim();
+
+  if (cat.includes("veggie")) return "VE";
+  if (cat.includes("vegan")) return "VF";
+
+  return "";
+}
+
+function normalizeDishType(value) {
+  const s = String(value || "").trim().toLowerCase();
+  if (s === "vegan") return "Vegan";
+  return "Vegetarian";
+}
+
+function slugifyForId(value) {
+  return String(value || "")
+    .toLowerCase()
+    .trim()
+    .replace(/['"]/g, "")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 60);
+}
+
+function makeReadableDocId(value, prefix = "") {
+  const base = slugifyForId(value) || "item";
+  const now = new Date();
+  const pad = (x) => String(x).padStart(2, "0");
+
+  return `${prefix}${base}-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(
+    now.getDate()
+  )}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+}
+
+function haversineKm(lat1, lng1, lat2, lng2) {
+  const toRad = (d) => (d * Math.PI) / 180;
+  const R = 6371;
+
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) *
+      Math.cos(toRad(lat2)) *
+      Math.sin(dLng / 2) ** 2;
+
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+async function compressImageFile(file, maxWidth = 1400, quality = 0.72) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    const reader = new FileReader();
+
+    reader.onload = () => {
+      img.src = reader.result;
+    };
+
+    reader.onerror = reject;
+    img.onerror = reject;
+
+    img.onload = () => {
+      const scale = Math.min(1, maxWidth / img.width);
+      const width = Math.round(img.width * scale);
+      const height = Math.round(img.height * scale);
+
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+
+      const ctx = canvas.getContext("2d");
+      if (!ctx) {
+        reject(new Error("Could not create canvas context"));
+        return;
+      }
+
+      ctx.drawImage(img, 0, 0, width, height);
+
+      canvas.toBlob(
+        (blob) => {
+          if (!blob) {
+            reject(new Error("Image compression failed"));
+            return;
+          }
+
+          resolve(blob);
+        },
+        "image/jpeg",
+        quality
+      );
+    };
+
+    reader.readAsDataURL(file);
+  });
+}
+
+function loadLocalPhotos() {
+  try {
+    const raw = localStorage.getItem(LS_PHOTOS_KEY);
+    if (!raw) return {};
+    const obj = JSON.parse(raw);
+    return obj && typeof obj === "object" ? obj : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveLocalPhotos(mapObj) {
+  try {
+    localStorage.setItem(LS_PHOTOS_KEY, JSON.stringify(mapObj));
+  } catch {}
+}
+
+function uniqueDishNamesFromPlace(place) {
+  const out = new Map();
+  const reviews = Array.isArray(place?.reviews) ? place.reviews : [];
+
+  for (const r of reviews) {
+    const name = String(r?.dishName || "").trim();
+    if (!name) continue;
+
+    const key = name.toLowerCase();
+
+    if (!out.has(key)) {
+      out.set(key, {
+        name,
+        type: r?.dishType ? normalizeDishType(r.dishType) : "",
+      });
+    }
+  }
+
+  return Array.from(out.values()).sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function getNextAnonymousName(place) {
+  const reviews = Array.isArray(place?.reviews) ? place.reviews : [];
+  let highest = 0;
+
+  for (const r of reviews) {
+    const author = String(r?.author || "").trim().toLowerCase();
+    const match = author.match(/^anonymous\s*(\d+)$/i);
+
+    if (match && Number.isFinite(Number(match[1]))) {
+      highest = Math.max(highest, Number(match[1]));
+    }
+  }
+
+  return `Anonymous${highest + 1}`;
+}
+
 function createPinIcon(label) {
-  const bg =
-    label === "VE"
-      ? "#f4c542"
-      : label === "VF"
-      ? "#2e7d32"
-      : "#2e7d32";
+  const bg = label === "VE" ? "#f4c542" : "#2e7d32";
 
   return L.divIcon({
     className: "veggie-pin-marker",
     html: `
-      <div style="
-        position: relative;
-        width: 22px;
-        height: 32px;
-      ">
+      <div style="position: relative; width: 22px; height: 32px;">
         <div style="
           position: absolute;
           left: 50%;
@@ -158,7 +364,6 @@ function createPinIcon(label) {
           box-shadow: 0 3px 8px rgba(0,0,0,0.22);
           box-sizing: border-box;
         "></div>
-
         <div style="
           position: absolute;
           left: 50%;
@@ -182,11 +387,7 @@ function createUserLocationIcon() {
   return L.divIcon({
     className: "user-location-marker",
     html: `
-      <div style="
-        position: relative;
-        width: 22px;
-        height: 22px;
-      ">
+      <div style="position: relative; width: 22px; height: 22px;">
         <div style="
           position: absolute;
           inset: 0;
@@ -216,19 +417,22 @@ function createUserLocationIcon() {
 
 function makeClusterIcon(cluster) {
   const count = cluster.getChildCount();
+
   return L.divIcon({
     html: `
       <div style="
         background: rgba(46,125,50,0.95);
-        width:42px;height:42px;
+        width:42px;
+        height:42px;
         border-radius:50%;
-        display:flex;align-items:center;justify-content:center;
-        color:white;font-weight:900;
+        display:flex;
+        align-items:center;
+        justify-content:center;
+        color:white;
+        font-weight:900;
         border:3px solid white;
         box-shadow:0 6px 16px rgba(0,0,0,0.25);
-      ">
-        ${count}
-      </div>
+      ">${count}</div>
     `,
     className: "veggie-cluster",
     iconSize: L.point(42, 42),
@@ -237,92 +441,227 @@ function makeClusterIcon(cluster) {
 
 function useIsMobile(maxWidth = 900) {
   const [isMobile, setIsMobile] = useState(() =>
-    typeof window !== "undefined" ? window.matchMedia(`(max-width:${maxWidth}px)`).matches : false
+    typeof window !== "undefined"
+      ? window.matchMedia(`(max-width:${maxWidth}px)`).matches
+      : false
   );
 
   useEffect(() => {
     const mq = window.matchMedia(`(max-width:${maxWidth}px)`);
     const onChange = () => setIsMobile(mq.matches);
+
     onChange();
     mq.addEventListener?.("change", onChange);
+
     return () => mq.removeEventListener?.("change", onChange);
   }, [maxWidth]);
 
   return isMobile;
 }
 
-/* -----------------------------
-   Local photos (persisted)
------------------------------ */
-
-const LS_PHOTOS_KEY = "veggieMap_userPhotos_v1";
-
-function loadLocalPhotos() {
-  try {
-    const raw = localStorage.getItem(LS_PHOTOS_KEY);
-    if (!raw) return {};
-    const obj = JSON.parse(raw);
-    return obj && typeof obj === "object" ? obj : {};
-  } catch {
-    return {};
-  }
-}
-
-function saveLocalPhotos(mapObj) {
-  try {
-    localStorage.setItem(LS_PHOTOS_KEY, JSON.stringify(mapObj));
-  } catch {}
-}
-
-/* -----------------------------
-   Map helper for recentering
------------------------------ */
-
-function RecenterMap({ center, zoom }) {
-  const map = useMap();
+function useDebouncedValue(value, delay = 300) {
+  const [debounced, setDebounced] = useState(value);
 
   useEffect(() => {
-    if (!center) return;
-    map.flyTo(center, zoom ?? map.getZoom(), {
-      animate: true,
-      duration: 0.9,
-    });
-  }, [center, zoom, map]);
+    const t = window.setTimeout(() => setDebounced(value), delay);
+    return () => window.clearTimeout(t);
+  }, [value, delay]);
 
-  return null;
+  return debounced;
+}
+
+function matchesPlace(place, q, searchMode) {
+  if (!q) return true;
+
+  const name = String(place.name || "").toLowerCase();
+  const city = String(place.city || "").toLowerCase();
+  const addr = String(place.location || "").toLowerCase();
+  const reviews = Array.isArray(place.reviews) ? place.reviews : [];
+
+  const reviewSearchText = reviews
+    .map(
+      (r) =>
+        `${r.author || ""} ${r.text || ""} ${r.dishName || ""} ${r.dishType || ""} ${
+          r.rating || ""
+        }`
+    )
+    .join(" ")
+    .toLowerCase();
+
+  const dishNameSearchText = reviews
+    .map((r) => `${r.dishName || ""}`)
+    .join(" ")
+    .toLowerCase();
+
+  if (searchMode === "restaurant") return name.includes(q);
+  if (searchMode === "region") return city.includes(q) || addr.includes(q);
+  if (searchMode === "dishreview") return dishNameSearchText.includes(q);
+
+  return (
+    name.includes(q) ||
+    city.includes(q) ||
+    addr.includes(q) ||
+    reviewSearchText.includes(q)
+  );
 }
 
 /* -----------------------------
-   Firestore reviews
+   Firestore Reads
 ----------------------------- */
 
 async function fetchApprovedReviewsByPlace() {
-  const snap = await getDocs(
-    fsQuery(collection(db, "reviews"), where("status", "==", "approved"))
-  );
-
+  const q = fsQuery(collection(db, "reviews"), where("status", "==", "approved"));
+  const snap = await getDocs(q);
   const byPlace = {};
 
   snap.forEach((docSnap) => {
-    const data = docSnap.data();
+    const data = docSnap.data() || {};
     const pid = String(data.placeId || "").trim();
+
     if (!pid) return;
+
     if (!byPlace[pid]) byPlace[pid] = [];
+
     byPlace[pid].push({
       id: docSnap.id,
       ...data,
+      dishType: data.dishType ? normalizeDishType(data.dishType) : "",
+      dishName: data.dishName || "",
+      dishPhotoUrl: normalizeMediaUrl(data.dishPhotoUrl || ""),
     });
   });
 
   Object.keys(byPlace).forEach((pid) => {
-    byPlace[pid].sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
+    byPlace[pid].sort((a, b) => {
+      const at = a.createdAt?.seconds ?? 0;
+      const bt = b.createdAt?.seconds ?? 0;
+      return bt - at;
+    });
+  });
+
+  return byPlace;
+}
+
+async function fetchApprovedPhotosByPlace() {
+  const q = fsQuery(collection(db, "photos"), where("status", "==", "approved"));
+  const snap = await getDocs(q);
+  const byPlace = {};
+
+  snap.forEach((docSnap) => {
+    const data = docSnap.data() || {};
+    const pid = String(data.placeId || "").trim();
+    const imageUrl = normalizeMediaUrl(data.imageUrl || data.photoUrl || data.url || "");
+
+    if (!pid || !imageUrl) return;
+
+    if (!byPlace[pid]) byPlace[pid] = [];
+
+    byPlace[pid].push({
+      id: docSnap.id,
+      src: imageUrl,
+      ts: data.createdAt?.seconds ? data.createdAt.seconds * 1000 : 0,
+    });
+  });
+
+  Object.keys(byPlace).forEach((pid) => {
+    byPlace[pid].sort((a, b) => (b.ts || 0) - (a.ts || 0));
   });
 
   return byPlace;
 }
 
 /* -----------------------------
-   Component
+   Memo Components
+----------------------------- */
+
+const ResultsList = memo(function ResultsList({ filteredResults, searchMode, onSelect }) {
+  if (filteredResults.length === 0) {
+    return <div style={styles.empty}>No matches.</div>;
+  }
+
+  return filteredResults.slice(0, 200).map((p) => (
+    <button key={p.id} type="button" style={styles.resultItem} onClick={() => onSelect(p)}>
+      <div style={styles.resultTop}>
+        <div style={styles.resultName}>{p.name}</div>
+        <div style={styles.resultBadge}>{p._label || ""}</div>
+      </div>
+
+      {p.location && <div style={styles.resultAddr}>{p.location}</div>}
+
+      {searchMode === "dishreview" && Array.isArray(p.reviews) && p.reviews.length > 0 && (
+        <div style={styles.resultReviewPreview}>
+          {p.reviews[0]?.dishName || ""}
+        </div>
+      )}
+    </button>
+  ));
+});
+
+const MarkerLayer = memo(function MarkerLayer({
+  places,
+  iconsByLabel,
+  selectedId,
+  onSelect,
+  markerRefs,
+  clusterRef,
+}) {
+  return (
+    <MarkerClusterGroup
+      ref={clusterRef}
+      chunkedLoading
+      spiderfyOnMaxZoom={false}
+      showCoverageOnHover={false}
+      removeOutsideVisibleBounds={false}
+      maxClusterRadius={40}
+      disableClusteringAtZoom={17}
+      iconCreateFunction={makeClusterIcon}
+    >
+      {places.map((p) => (
+        <Marker
+          key={p.id}
+          position={[p.lat, p.lng]}
+          icon={iconsByLabel[p._label] ?? iconsByLabel[""]}
+          eventHandlers={{ click: () => onSelect(p) }}
+          ref={(refObj) => {
+            if (refObj) markerRefs.current[p.id] = refObj;
+          }}
+        >
+          <Popup>
+            <div style={{ minWidth: 220 }}>
+              <div style={{ fontWeight: 900, fontSize: 14 }}>{p.name}</div>
+
+              {p.location && (
+                <div style={{ marginTop: 8, fontSize: 12, opacity: 0.9 }}>{p.location}</div>
+              )}
+
+              {(!selectedId || selectedId !== p.id) && (
+                <div style={{ marginTop: 10 }}>
+                  <button
+                    type="button"
+                    style={{
+                      border: "none",
+                      background: "transparent",
+                      color: "#2e7d32",
+                      fontWeight: 900,
+                      padding: 0,
+                      cursor: "pointer",
+                    }}
+                    onClick={() => onSelect(p)}
+                  >
+                    Open details →
+                  </button>
+                </div>
+              )}
+            </div>
+          </Popup>
+        </Marker>
+      ))}
+    </MarkerClusterGroup>
+  );
+});
+
+/* -----------------------------
+   Main Component
 ----------------------------- */
 
 export default function MapView() {
@@ -332,6 +671,8 @@ export default function MapView() {
   const [places, setPlaces] = useState([]);
 
   const [queryText, setQueryText] = useState("");
+  const debouncedQueryText = useDebouncedValue(queryText, 300);
+
   const [searchMode, setSearchMode] = useState("all");
   const [searchOpen, setSearchOpen] = useState(false);
 
@@ -339,23 +680,41 @@ export default function MapView() {
   const [selected, setSelected] = useState(null);
   const [detailTab, setDetailTab] = useState("overview");
 
-  const mapRef = useRef(null);
-  const markerRefs = useRef({});
-  const clusterRef = useRef(null);
-  const topUIRef = useRef(null);
+  const [nearMeOnly, setNearMeOnly] = useState(false);
+  const [nearMeRadiusKm, setNearMeRadiusKm] = useState(10);
 
   const [photoFailed, setPhotoFailed] = useState(false);
-  const [menuFailed, setMenuFailed] = useState(false);
 
-  const [addingReview, setAddingReview] = useState(false);
-  const [submittingReview, setSubmittingReview] = useState(false);
-  const [reviewMessage, setReviewMessage] = useState("");
-  const [newReview, setNewReview] = useState({ author: "", rating: "", text: "" });
+  const [addingDishReview, setAddingDishReview] = useState(false);
+  const [submittingDishReview, setSubmittingDishReview] = useState(false);
+  const [newDishReview, setNewDishReview] = useState({
+    name: "",
+    dishName: "",
+    rating: "5",
+    dishType: "Vegetarian",
+    text: "",
+  });
+
+  const [newDishReviewPhotoFile, setNewDishReviewPhotoFile] = useState(null);
+  const [newDishReviewPhotoPreview, setNewDishReviewPhotoPreview] = useState("");
+
+  const [reportOpen, setReportOpen] = useState(false);
+  const [submittingReport, setSubmittingReport] = useState(false);
+  const [reportMessage, setReportMessage] = useState("");
+  const [reportTarget, setReportTarget] = useState({
+    placeId: "",
+    placeName: "",
+  });
+  const [reportForm, setReportForm] = useState({
+    name: "",
+    category: "location_changed",
+    message: "",
+  });
 
   const [localPhotosById, setLocalPhotosById] = useState(() =>
     typeof window !== "undefined" ? loadLocalPhotos() : {}
   );
-  const fileInputRef = useRef(null);
+  const [uploadingPhoto, setUploadingPhoto] = useState(false);
 
   const [viewerOpen, setViewerOpen] = useState(false);
   const [viewerSrc, setViewerSrc] = useState("");
@@ -364,11 +723,46 @@ export default function MapView() {
   const [userLocation, setUserLocation] = useState(null);
   const [userLocationError, setUserLocationError] = useState("");
   const [locatingUser, setLocatingUser] = useState(false);
+  const [watchingUserLocation, setWatchingUserLocation] = useState(false);
 
   const [sheetY, setSheetY] = useState(0);
   const [dragging, setDragging] = useState(false);
-  const dragStartRef = useRef({ y: 0, startSheetY: 0 });
   const [maxSheetY, setMaxSheetY] = useState(520);
+
+  const [flaggedReviewIds, setFlaggedReviewIds] = useState({});
+  const [aboutOpen, setAboutOpen] = useState(false);
+  const [legendOpen, setLegendOpen] = useState(false);
+
+  const mapRef = useRef(null);
+  const markerRefs = useRef({});
+  const clusterRef = useRef(null);
+  const topUIRef = useRef(null);
+  const detailCardRef = useRef(null);
+  const hasCenteredOnUserRef = useRef(false);
+  const watchIdRef = useRef(null);
+  const fileInputRef = useRef(null);
+  const dishReviewPhotoInputRef = useRef(null);
+  const dragStartRef = useRef({ y: 0, startSheetY: 0 });
+
+  const getMap = useCallback(() => {
+    return mapRef.current?.leafletElement || mapRef.current;
+  }, []);
+
+  const getClusterGroup = useCallback(() => {
+    return clusterRef.current?.leafletElement || clusterRef.current || null;
+  }, []);
+
+  const iconsByLabel = useMemo(() => {
+    return {
+      VE: createPinIcon("VE"),
+      VF: createPinIcon("VF"),
+      "": createPinIcon(""),
+    };
+  }, []);
+
+  const userLocationIcon = useMemo(() => createUserLocationIcon(), []);
+
+  const savedDishOptions = useMemo(() => uniqueDishNamesFromPlace(selected), [selected]);
 
   function openViewer(src) {
     if (!src) return;
@@ -383,13 +777,105 @@ export default function MapView() {
     setViewerScale(1);
   }
 
+  function clearDishReviewPhoto() {
+    if (newDishReviewPhotoPreview) {
+      URL.revokeObjectURL(newDishReviewPhotoPreview);
+    }
+
+    setNewDishReviewPhotoFile(null);
+    setNewDishReviewPhotoPreview("");
+  }
+
+  function onDishReviewPhotoSelected(files) {
+    const file = Array.from(files || []).find((f) => f.type.startsWith("image/"));
+
+    if (!file) {
+      alert("Please choose an image file.");
+      return;
+    }
+
+    if (newDishReviewPhotoPreview) {
+      URL.revokeObjectURL(newDishReviewPhotoPreview);
+    }
+
+    setNewDishReviewPhotoFile(file);
+    setNewDishReviewPhotoPreview(URL.createObjectURL(file));
+  }
+
+  function openReportPlace(place) {
+    setReportMessage("");
+    setReportTarget({
+      placeId: place.id,
+      placeName: place.name,
+    });
+    setReportForm({
+      name: "",
+      category: "location_changed",
+      message: "",
+    });
+    setReportOpen(true);
+  }
+
+  function closeReportIssue() {
+    setReportOpen(false);
+    setReportMessage("");
+    setSubmittingReport(false);
+  }
+
+  function fitNearMeOnce(lat, lng, radiusKm = nearMeRadiusKm) {
+    const map = getMap();
+    if (!map) return;
+
+    const radiusMeters = radiusKm * 1000;
+    const latOffset = radiusMeters / 111320;
+    const lngOffset = radiusMeters / (111320 * Math.cos((lat * Math.PI) / 180));
+
+    const bounds = [
+      [lat - latOffset, lng - lngOffset],
+      [lat + latOffset, lng + lngOffset],
+    ];
+
+    setTimeout(() => {
+      map.invalidateSize();
+      map.fitBounds(bounds, {
+        padding: [30, 30],
+        maxZoom: 16,
+        animate: true,
+      });
+    }, 100);
+  }
+
+  function addReviewToCurrentPlace(review) {
+    setPlaces((prev) =>
+      prev.map((place) => {
+        if (place.id !== selected?.id) return place;
+
+        return {
+          ...place,
+          reviews: [review, ...(Array.isArray(place.reviews) ? place.reviews : [])],
+        };
+      })
+    );
+
+    setSelected((prev) => {
+      if (!prev) return prev;
+
+      return {
+        ...prev,
+        reviews: [review, ...(Array.isArray(prev.reviews) ? prev.reviews : [])],
+      };
+    });
+  }
+
   useEffect(() => {
     function recalc() {
       const h = typeof window !== "undefined" ? window.innerHeight : 800;
       setMaxSheetY(Math.max(260, Math.round(h * 0.78)));
     }
+
     recalc();
     window.addEventListener("resize", recalc);
+
     return () => window.removeEventListener("resize", recalc);
   }, []);
 
@@ -397,127 +883,143 @@ export default function MapView() {
     if (searchOpen) setSheetY(0);
   }, [searchOpen]);
 
-  function onSheetPointerDown(e) {
-    setDragging(true);
-    const clientY = e.touches?.[0]?.clientY ?? e.clientY ?? 0;
-    dragStartRef.current = { y: clientY, startSheetY: sheetY };
-  }
+  useEffect(() => {
+    return () => {
+      if (
+        typeof window !== "undefined" &&
+        navigator.geolocation &&
+        watchIdRef.current != null
+      ) {
+        navigator.geolocation.clearWatch(watchIdRef.current);
+        watchIdRef.current = null;
+      }
+    };
+  }, []);
 
-  function onSheetPointerMove(e) {
-    if (!dragging) return;
-    const clientY = e.touches?.[0]?.clientY ?? e.clientY ?? 0;
-    const dy = clientY - dragStartRef.current.y;
-    const next = Math.min(Math.max(dragStartRef.current.startSheetY + dy, 0), maxSheetY);
-    setSheetY(next);
-  }
-
-  function onSheetPointerUp() {
-    if (!dragging) return;
-    setDragging(false);
-    const closeThreshold = maxSheetY * 0.2;
-    if (sheetY > closeThreshold) {
-      setSearchOpen(false);
-      setSheetY(0);
-      return;
+  useEffect(() => {
+    if (!userLocation && nearMeOnly) {
+      setNearMeOnly(false);
     }
-    setSheetY(0);
-  }
+  }, [userLocation, nearMeOnly]);
+
+  useEffect(() => {
+    if (!selected || reportOpen || aboutOpen || viewerOpen || legendOpen) return;
+
+    const onPointerDownCapture = (e) => {
+      const card = detailCardRef.current;
+      if (!card) return;
+
+      if (!card.contains(e.target)) {
+        setSelected(null);
+        setDetailTab("overview");
+        setAddingDishReview(false);
+      }
+    };
+
+    document.addEventListener("pointerdown", onPointerDownCapture, true);
+
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDownCapture, true);
+    };
+  }, [selected, reportOpen, aboutOpen, viewerOpen, legendOpen]);
 
   useEffect(() => {
     async function loadData() {
       try {
-        const res = await fetch("/Veggie%20Map%20Data.csv");
-        if (!res.ok) throw new Error(`CSV not found or failed to load (${res.status})`);
-        const text = await res.text();
-
-        const parsed = Papa.parse(text, { header: true, skipEmptyLines: true });
-        const data = parsed.data || [];
-
-        const headers = (parsed.meta?.fields || []).filter(Boolean);
-        const headerMap = {};
-        for (const h of headers) headerMap[normHeader(h)] = h;
-
-        const ID_CANDS = ["id", "restaurant id", "place id"];
-        const NAME_CANDS = ["restaurants name", "restaurant name", "name", "restaurant", "restaurantsname"];
-        const LOC_CANDS = ["location", "address", "full address", "street address"];
-        const CAT_CANDS = ["category", "type"];
-        const CITY_CANDS = ["city", "region", "area"];
-        const URL_CANDS = ["url", "link", "maps url", "google url", "google maps", "googlemaps", "website"];
-        const LAT_CANDS = ["latitude", "lat"];
-        const LNG_CANDS = ["longitude", "lng", "lon", "long"];
-        const PHOTO_CANDS = ["photo", "photo url", "image", "image url", "picture", "picture url"];
-        const MENU_CANDS = ["menu", "menu url", "menu image", "menu image url"];
-        const ABOUT_CANDS = ["about", "description", "notes"];
-        const PHONE_CANDS = ["phone", "telephone"];
-        const PRICE_CANDS = ["price", "price range"];
-        const HOURS_CANDS = ["hours", "opening hours", "open hours"];
-        const PERCENT_VEGAN_CANDS = [
-          "percent vegan",
-          "vegan percent",
-          "vegan percentage",
-          "% vegan",
-          "percent vegan options",
-          "vegan options percent",
-        ];
-
         let reviewsByPlace = {};
+        let approvedPhotosByPlace = {};
+
         try {
           reviewsByPlace = await fetchApprovedReviewsByPlace();
         } catch (err) {
           console.error("Firestore reviews failed to load:", err);
-          reviewsByPlace = {};
+        }
+
+        try {
+          approvedPhotosByPlace = await fetchApprovedPhotosByPlace();
+        } catch (err) {
+          console.error("Firestore approved photos failed to load:", err);
         }
 
         const localPhotos = typeof window !== "undefined" ? loadLocalPhotos() : {};
         setLocalPhotosById(localPhotos);
 
-        const cleaned = data
-          .map((row, i) => {
-            const id = String(pickField(row, headerMap, ID_CANDS)).trim() || String(i);
+        const snap = await getDocs(collection(db, "restaurants"));
 
-            const name = String(pickField(row, headerMap, NAME_CANDS)).trim();
-            const location = String(pickField(row, headerMap, LOC_CANDS)).trim();
-            const category = String(pickField(row, headerMap, CAT_CANDS)).trim();
-            const city = String(pickField(row, headerMap, CITY_CANDS)).trim();
-            const urlRaw = String(pickField(row, headerMap, URL_CANDS)).trim();
+        const cleaned = snap.docs
+          .map((docSnap, i) => {
+            const data = docSnap.data() || {};
 
-            const lat = toNumber(pickField(row, headerMap, LAT_CANDS));
-            const lng = toNumber(pickField(row, headerMap, LNG_CANDS));
+            const id = String(docSnap.id || "").trim() || String(i);
+            const number = String(data.number || "").trim();
+
+            const legacyZeroBasedId =
+              number && Number.isFinite(Number(number))
+                ? String(Number(number) - 1)
+                : "";
+
+            const reviews =
+              reviewsByPlace[id] ||
+              reviewsByPlace[number] ||
+              reviewsByPlace[legacyZeroBasedId] ||
+              [];
+
+            const approvedPhotos =
+              approvedPhotosByPlace[id] ||
+              approvedPhotosByPlace[number] ||
+              approvedPhotosByPlace[legacyZeroBasedId] ||
+              [];
+
+            const lat = toNumber(data.lat);
+            const lng = toNumber(data.lng);
             if (lat == null || lng == null) return null;
 
-            const photoUrl = normalizeMediaUrl(pickField(row, headerMap, PHOTO_CANDS));
-            const menuUrl = normalizeMediaUrl(pickField(row, headerMap, MENU_CANDS));
-            const about = String(pickField(row, headerMap, ABOUT_CANDS)).trim();
-            const phone = String(pickField(row, headerMap, PHONE_CANDS)).trim();
-            const price = String(pickField(row, headerMap, PRICE_CANDS)).trim();
-            const hours = String(pickField(row, headerMap, HOURS_CANDS)).trim();
-            const percentVegan = String(pickField(row, headerMap, PERCENT_VEGAN_CANDS)).trim();
+            const name = String(data.name || "").trim();
+            const photoRaw = getPhotoRaw(data);
 
             return {
               id,
+              number,
               name: name || "(Missing name)",
-              location,
-              category,
-              city,
-              url: normalizeUrl(urlRaw),
+              location: String(data.location || "").trim(),
+              category: String(data.category || "").trim(),
+              city: String(data.city || "").trim(),
+              url: normalizeUrl(data.url || ""),
               lat,
               lng,
-              _label: labelForCategory(category),
-              photoUrl,
-              menuUrl,
-              about,
-              phone,
-              price,
-              hours,
-              percentVegan,
-              reviews: reviewsByPlace[id] || [],
+              _label: labelForCategory(data.category),
+              photoUrl: normalizeMediaUrl(photoRaw),
+              _debugPhotoRaw: photoRaw,
+              about: String(data.about || data.description || data.notes || "").trim(),
+              phone: String(data.phone || data.telephone || "").trim(),
+              price: String(data.price || data.priceRange || "").trim(),
+              hours: String(data.hours || data.openingHours || data.openHours || "").trim(),
+              percentVegan: String(
+                data.percentVegan ||
+                  data.veganPercent ||
+                  data.veganPercentage ||
+                  data["% vegan"] ||
+                  ""
+              ).trim(),
+              reviews,
+              approvedPhotos,
             };
           })
-          .filter(Boolean);
+          .filter(Boolean)
+          .sort((a, b) => {
+            const an = Number(a.number);
+            const bn = Number(b.number);
+
+            if (Number.isFinite(an) && Number.isFinite(bn)) return an - bn;
+            if (Number.isFinite(an)) return -1;
+            if (Number.isFinite(bn)) return 1;
+
+            return String(a.name || "").localeCompare(String(b.name || ""));
+          });
 
         setPlaces(cleaned);
       } catch (err) {
-        console.error("CSV / Firestore load error:", err);
+        console.error("Firestore load error:", err);
         setPlaces([]);
       }
     }
@@ -540,77 +1042,221 @@ export default function MapView() {
 
     document.addEventListener("pointerdown", onPointerDownCapture, true);
     document.addEventListener("keydown", onKeyDown);
+
     return () => {
       document.removeEventListener("pointerdown", onPointerDownCapture, true);
       document.removeEventListener("keydown", onKeyDown);
     };
   }, [searchOpen]);
 
-  const iconsByLabel = useMemo(() => {
-    return {
-      VE: createPinIcon("VE"),
-      VF: createPinIcon("VF"),
-      "": createPinIcon(""),
-    };
-  }, []);
-
-  const userLocationIcon = useMemo(() => createUserLocationIcon(), []);
-
-  function getClusterGroup() {
-    return clusterRef.current?.leafletElement || clusterRef.current || null;
+  function onSheetPointerDown(e) {
+    setDragging(true);
+    const clientY = e.touches?.[0]?.clientY ?? e.clientY ?? 0;
+    dragStartRef.current = { y: clientY, startSheetY: sheetY };
   }
 
-  function getMap() {
-    return mapRef.current?.leafletElement || mapRef.current;
+  function onSheetPointerMove(e) {
+    if (!dragging) return;
+
+    const clientY = e.touches?.[0]?.clientY ?? e.clientY ?? 0;
+    const dy = clientY - dragStartRef.current.y;
+
+    const next = Math.min(
+      Math.max(dragStartRef.current.startSheetY + dy, 0),
+      maxSheetY
+    );
+
+    setSheetY(next);
   }
+
+  function onSheetPointerUp() {
+    if (!dragging) return;
+
+    setDragging(false);
+
+    const closeThreshold = maxSheetY * 0.2;
+
+    if (sheetY > closeThreshold) {
+      setSearchOpen(false);
+      setSheetY(0);
+      return;
+    }
+
+    setSheetY(0);
+  }
+
+  function matchesWithAllFilters(place, q) {
+    if (activeCategories.length > 0) {
+      const cat = String(place.category || "").toLowerCase();
+
+      const matchesAny = activeCategories.some((f) => {
+        if (f === "veggie") return cat.includes("veggie");
+        if (f === "vegan") return cat.includes("vegan");
+        return false;
+      });
+
+      if (!matchesAny) return false;
+    }
+
+    if (nearMeOnly && userLocation) {
+      const dist = haversineKm(userLocation.lat, userLocation.lng, place.lat, place.lng);
+      if (dist > nearMeRadiusKm) return false;
+    }
+
+    return matchesPlace(place, q, searchMode);
+  }
+
+  const filteredResults = useMemo(() => {
+    const q = queryText.trim().toLowerCase();
+    return places.filter((p) => matchesWithAllFilters(p, q));
+  }, [
+    places,
+    queryText,
+    searchMode,
+    activeCategories,
+    nearMeOnly,
+    nearMeRadiusKm,
+    userLocation,
+  ]);
+
+  const filteredMapPlaces = useMemo(() => {
+    const q = debouncedQueryText.trim().toLowerCase();
+    return places.filter((p) => matchesWithAllFilters(p, q));
+  }, [
+    places,
+    debouncedQueryText,
+    searchMode,
+    activeCategories,
+    nearMeOnly,
+    nearMeRadiusKm,
+    userLocation,
+  ]);
+
+  const combinedDishReviews = useMemo(() => {
+    if (!selected) return [];
+
+    return (selected.reviews || [])
+      .map((r) => ({
+        id: `review-${r.id || Math.random()}`,
+        rawId: r.id || "",
+        createdAtSec: r.createdAt?.seconds ?? 0,
+        author: r.author || "",
+        dishName: r.dishName || "",
+        dishType: r.dishType ? normalizeDishType(r.dishType) : "",
+        rating: r.rating,
+        text: r.text || "",
+        dishPhotoUrl: normalizeMediaUrl(r.dishPhotoUrl || ""),
+      }))
+      .sort((a, b) => b.createdAtSec - a.createdAtSec);
+  }, [selected]);
 
   function computeStats(place) {
     const reviews = Array.isArray(place?.reviews) ? place.reviews : [];
-    const rated = reviews.filter((r) => typeof r?.rating === "number" && Number.isFinite(r.rating));
+
+    const rated = reviews.filter(
+      (r) => typeof r?.rating === "number" && Number.isFinite(r.rating)
+    );
 
     const displayCount = reviews.length;
+
     const displayRating =
       rated.length > 0 ? rated.reduce((sum, r) => sum + r.rating, 0) / rated.length : null;
 
     return { displayCount, displayRating };
   }
 
-  function focusOn(p) {
-    const map = getMap();
-    if (!map) return;
-
-    try {
-      map.invalidateSize();
-    } catch {}
-
-    const targetZoom = 17;
-
-    requestAnimationFrame(() => {
-      map.flyTo([p.lat, p.lng], targetZoom, { animate: true, duration: 0.6 });
+  function toggleCategory(val) {
+    setActiveCategories((prev) => {
+      const has = prev.includes(val);
+      if (has) return prev.filter((x) => x !== val);
+      return [...prev, val];
     });
-
-    window.setTimeout(() => {
-      const marker = markerRefs.current[p.id];
-      if (!marker) return;
-
-      const clusterGroup = getClusterGroup();
-      const currentZoom = map.getZoom();
-
-      if (
-        clusterGroup &&
-        typeof clusterGroup.zoomToShowLayer === "function" &&
-        currentZoom < 17
-      ) {
-        clusterGroup.zoomToShowLayer(marker, () => marker.openPopup());
-        return;
-      }
-
-      marker.openPopup();
-    }, 650);
   }
 
-  function handleUseMyLocation() {
+  const focusOn = useCallback(
+    (p) => {
+      const map = getMap();
+      if (!map) return;
+
+      try {
+        map.invalidateSize();
+      } catch {}
+
+      const targetZoom = 17;
+
+      requestAnimationFrame(() => {
+        map.flyTo([p.lat, p.lng], targetZoom, {
+          animate: true,
+          duration: 0.6,
+        });
+      });
+
+      window.setTimeout(() => {
+        const marker = markerRefs.current[p.id];
+        if (!marker) return;
+
+        const clusterGroup = getClusterGroup();
+        const currentZoom = map.getZoom();
+
+        if (
+          clusterGroup &&
+          typeof clusterGroup.zoomToShowLayer === "function" &&
+          currentZoom < 17
+        ) {
+          clusterGroup.zoomToShowLayer(marker, () => marker.openPopup());
+          return;
+        }
+
+        marker.openPopup();
+      }, 650);
+    },
+    [getClusterGroup, getMap]
+  );
+
+  const selectPlace = useCallback(
+    (p) => {
+      setSelected(p);
+      setDetailTab("overview");
+      setSearchOpen(false);
+      setSheetY(0);
+      setPhotoFailed(false);
+      setAddingDishReview(false);
+      setSubmittingDishReview(false);
+      setNewDishReview({
+        name: "",
+        dishName: "",
+        rating: "5",
+        dishType: "Vegetarian",
+        text: "",
+      });
+      clearDishReviewPhoto();
+      focusOn(p);
+    },
+    [focusOn, newDishReviewPhotoPreview]
+  );
+
+  function closeSelectedPlace() {
+    setSelected(null);
+    setDetailTab("overview");
+    setAddingDishReview(false);
+    setSearchOpen(false);
+    setSheetY(0);
+    clearDishReviewPhoto();
+  }
+
+  const handleUseMyLocation = useCallback(() => {
     setUserLocationError("");
+
+    if (nearMeOnly) {
+      setNearMeOnly(false);
+      return;
+    }
+
+    if (userLocation) {
+      setNearMeOnly(true);
+      fitNearMeOnce(userLocation.lat, userLocation.lng, nearMeRadiusKm);
+      return;
+    }
 
     if (typeof window === "undefined" || !navigator.geolocation) {
       setUserLocationError("Geolocation is not supported on this device/browser.");
@@ -631,15 +1277,15 @@ export default function MapView() {
         }
 
         setUserLocation({ lat, lng });
+        setWatchingUserLocation(false);
+        setNearMeOnly(true);
         setLocatingUser(false);
 
-        const map = getMap();
-        if (map) {
-          map.flyTo([lat, lng], 14, { animate: true, duration: 0.9 });
-        }
+        fitNearMeOnce(lat, lng, nearMeRadiusKm);
       },
       (err) => {
         console.error("Geolocation error:", err);
+
         if (err?.code === 1) {
           setUserLocationError("Location permission was denied.");
         } else if (err?.code === 2) {
@@ -649,164 +1295,326 @@ export default function MapView() {
         } else {
           setUserLocationError("Unable to get your location.");
         }
+
+        setWatchingUserLocation(false);
         setLocatingUser(false);
+        hasCenteredOnUserRef.current = false;
       },
       {
-        enableHighAccuracy: false,
+        enableHighAccuracy: true,
         timeout: 10000,
-        maximumAge: 300000,
+        maximumAge: 5000,
       }
     );
-  }
+  }, [nearMeOnly, userLocation, nearMeRadiusKm]);
 
   function clearUserLocation() {
-    setUserLocation(null);
-    setUserLocationError("");
-  }
-
-  function toggleCategory(val) {
-    setActiveCategories((prev) => {
-      const has = prev.includes(val);
-      if (has) return prev.filter((x) => x !== val);
-      return [...prev, val];
-    });
-  }
-
-  const filtered = useMemo(() => {
-    const q = queryText.trim().toLowerCase();
-
-    return places.filter((p) => {
-      if (activeCategories.length > 0) {
-        const cat = String(p.category || "").toLowerCase();
-        const matchesAny = activeCategories.some((f) => {
-          if (f === "veggie") return cat.includes("veggie");
-          if (f === "vegan") return cat.includes("vegan");
-          return false;
-        });
-        if (!matchesAny) return false;
-      }
-
-      if (!q) return true;
-
-      const name = String(p.name || "").toLowerCase();
-      const city = String(p.city || "").toLowerCase();
-      const addr = String(p.location || "").toLowerCase();
-      const reviews = Array.isArray(p.reviews) ? p.reviews : [];
-
-      const reviewSearchText = reviews
-        .map((r) => `${r.author || ""} ${r.text || ""}`)
-        .join(" ")
-        .toLowerCase();
-
-      if (searchMode === "restaurant") return name.includes(q);
-      if (searchMode === "region") return city.includes(q) || addr.includes(q);
-      if (searchMode === "reviews") return reviewSearchText.includes(q);
-
-      return (
-        name.includes(q) ||
-        city.includes(q) ||
-        addr.includes(q) ||
-        reviewSearchText.includes(q)
-      );
-    });
-  }, [places, queryText, searchMode, activeCategories]);
-
-  function selectPlace(p) {
-    setSelected(p);
-    setDetailTab("overview");
-    setSearchOpen(false);
-    setSheetY(0);
-
-    setPhotoFailed(false);
-    setMenuFailed(false);
-    setAddingReview(false);
-    setSubmittingReview(false);
-    setReviewMessage("");
-    setNewReview({ author: "", rating: "", text: "" });
-
-    focusOn(p);
-  }
-
-  function goBackToSearch() {
-    setSelected(null);
-    setDetailTab("overview");
-    setSearchOpen(false);
-    setSheetY(0);
-  }
-
-  async function submitReview() {
-    if (!selected || submittingReview) return;
-
-    const text = String(newReview.text || "").trim();
-    if (!text) {
-      setReviewMessage("Please write a review first.");
-      return;
+    if (
+      typeof window !== "undefined" &&
+      navigator.geolocation &&
+      watchIdRef.current != null
+    ) {
+      navigator.geolocation.clearWatch(watchIdRef.current);
+      watchIdRef.current = null;
     }
 
-    const author = String(newReview.author || "").trim();
-    const ratingNum = Number(String(newReview.rating || "").trim());
-    const rating =
-      Number.isFinite(ratingNum) && ratingNum >= 0 && ratingNum <= 5 ? ratingNum : null;
+    hasCenteredOnUserRef.current = false;
+    setWatchingUserLocation(false);
+    setUserLocation(null);
+    setUserLocationError("");
+    setLocatingUser(false);
+    setNearMeOnly(false);
+  }
 
-    const reviewObj = {
-      placeId: selected.id,
-      placeName: selected.name,
-      author,
-      rating,
-      text,
+  async function flagReview(place, item) {
+    const localKey = `${place.id}-${item.rawId || item.id || item.dishName || item.text || "review"}`;
+
+    if (flaggedReviewIds[localKey]) return;
+
+    setFlaggedReviewIds((prev) => ({
+      ...prev,
+      [localKey]: "sending",
+    }));
+
+    const issueObj = {
+      author: "",
+      text: "",
       status: "pending",
-      createdAt: Date.now(),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      source: "dish-review-flag",
+      scope: "item",
+      category: "flagged_review",
+      placeId: place.id,
+      placeName: place.name,
+      itemId: item.rawId || item.id || "",
+      itemLabel: item.dishName || item.text?.slice(0, 40) || "Review",
     };
 
     try {
-      setSubmittingReview(true);
-      setReviewMessage("");
+      const reportDocId = makeReadableDocId(
+        `${place.name}-${item.dishName || "review"}-flag`,
+        "issue-"
+      );
 
-      await addDoc(collection(db, "reviews"), reviewObj);
+      await setDoc(doc(db, "issues_pending", reportDocId), issueObj);
 
-      setAddingReview(false);
-      setNewReview({ author: "", rating: "", text: "" });
-      setReviewMessage("Review submitted and waiting for approval.");
+      setFlaggedReviewIds((prev) => ({
+        ...prev,
+        [localKey]: "done",
+      }));
     } catch (err) {
-      console.error("Failed to save review:", err);
-      setReviewMessage("Could not submit review. Check Firestore rules below.");
+      console.error("Failed to flag review:", err);
+      alert("Could not flag review. Check your Firebase rules.");
+
+      setFlaggedReviewIds((prev) => {
+        const next = { ...prev };
+        delete next[localKey];
+        return next;
+      });
+    }
+  }
+
+  async function submitReportIssue() {
+    if (submittingReport) return;
+
+    const author = String(reportForm.name || "").trim() || "";
+    const category = String(reportForm.category || "other").trim();
+    const message = String(reportForm.message || "").trim();
+
+    const issueObj = {
+      author,
+      text: message,
+      status: "pending",
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      source: "place-report",
+      scope: "place",
+      category,
+      placeId: reportTarget.placeId || "",
+      placeName: reportTarget.placeName || "",
+      itemId: "",
+      itemLabel: "",
+    };
+
+    try {
+      setSubmittingReport(true);
+      setReportMessage("");
+
+      const reportDocId = makeReadableDocId(
+        `${reportTarget.placeName || "report"}-${category}`,
+        "issue-"
+      );
+
+      await setDoc(doc(db, "issues_pending", reportDocId), issueObj);
+
+      setReportOpen(false);
+      setReportForm({
+        name: "",
+        category: "location_changed",
+        message: "",
+      });
+
+      alert("Report sent.");
+    } catch (err) {
+      console.error("Failed to save issue report:", err);
+      setReportMessage("Could not submit report.");
+      alert("Could not submit report. Check your Firebase rules.");
     } finally {
-      setSubmittingReview(false);
+      setSubmittingReport(false);
+    }
+  }
+
+  async function submitDishReview() {
+    if (!selected || submittingDishReview) return;
+
+    const typedAuthor = String(newDishReview.name || "").trim();
+    const author = typedAuthor || getNextAnonymousName(selected);
+    const dishName = String(newDishReview.dishName || "").trim();
+    const text = String(newDishReview.text || "").trim();
+    const dishType = normalizeDishType(newDishReview.dishType);
+    const ratingNum = Number(String(newDishReview.rating || "").trim());
+
+    if (!dishName) {
+      alert("Please enter a dish name.");
+      return;
+    }
+
+    if (!Number.isFinite(ratingNum) || ratingNum < 0 || ratingNum > 5) {
+      alert("Please choose a dish rating from 0 to 5.");
+      return;
+    }
+
+    if (!text) {
+      alert("Please write a review.");
+      return;
+    }
+
+    const reviewDocId = makeReadableDocId(`${selected.name}-${dishName}`, "dish-review-");
+
+    let dishPhotoUrl = "";
+    let dishPhotoStoragePath = "";
+
+    try {
+      setSubmittingDishReview(true);
+
+      if (newDishReviewPhotoFile) {
+        const compressedBlob = await compressImageFile(newDishReviewPhotoFile, 1400, 0.72);
+        dishPhotoStoragePath = `dish_review_photos/${selected.id}/${reviewDocId}.jpg`;
+        const storageRef = ref(storage, dishPhotoStoragePath);
+
+        await uploadBytes(storageRef, compressedBlob, {
+          contentType: "image/jpeg",
+        });
+
+        dishPhotoUrl = await getDownloadURL(storageRef);
+      }
+
+      const reviewObj = {
+        placeId: selected.id,
+        placeName: selected.name,
+        author,
+        dishName,
+        dishType,
+        rating: ratingNum,
+        text,
+        dishPhotoUrl,
+        dishPhotoStoragePath,
+        status: "approved",
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+
+      await setDoc(doc(db, "reviews", reviewDocId), reviewObj);
+
+      const nowSeconds = Math.floor(Date.now() / 1000);
+      const localReview = {
+        id: reviewDocId,
+        ...reviewObj,
+        createdAt: { seconds: nowSeconds },
+        updatedAt: { seconds: nowSeconds },
+      };
+
+      addReviewToCurrentPlace(localReview);
+
+      setAddingDishReview(false);
+      setNewDishReview({
+        name: "",
+        dishName: "",
+        rating: "5",
+        dishType: "Vegetarian",
+        text: "",
+      });
+      clearDishReviewPhoto();
+
+      alert("Review submitted.");
+      setDetailTab("dishreview");
+    } catch (err) {
+      console.error("Failed to save dish review:", err);
+      alert("Could not post review. Check your Firebase rules and try again.");
+    } finally {
+      setSubmittingDishReview(false);
     }
   }
 
   async function onUploadPhotos(files) {
-    if (!selected || !files || files.length === 0) return;
+    if (!selected || !files || files.length === 0 || uploadingPhoto) return;
 
-    const id = selected.id;
+    const file = Array.from(files).find((f) => f.type.startsWith("image/"));
 
-    const readFile = (file) =>
-      new Promise((resolve) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result || ""));
-        reader.readAsDataURL(file);
+    if (!file) {
+      alert("Please choose an image file.");
+      return;
+    }
+
+    try {
+      setUploadingPhoto(true);
+
+      const compressedBlob = await compressImageFile(file, 1400, 0.72);
+      const photoId = makeReadableDocId(`${selected.name}-photo`, "photo-");
+      const storagePath = `restaurant_photos/${selected.id}/${photoId}.jpg`;
+      const storageRef = ref(storage, storagePath);
+
+      await uploadBytes(storageRef, compressedBlob, {
+        contentType: "image/jpeg",
       });
 
-    const imgs = [];
-    for (const f of Array.from(files).slice(0, 6)) {
-      if (!f.type.startsWith("image/")) continue;
-      const dataUrl = await readFile(f);
-      if (dataUrl) imgs.push({ src: dataUrl, ts: Date.now() });
-    }
-    if (imgs.length === 0) return;
+      const imageUrl = await getDownloadURL(storageRef);
 
-    setLocalPhotosById((prev) => {
-      const next = { ...prev };
-      const arr = Array.isArray(next[id]) ? next[id] : [];
-      next[id] = [...imgs, ...arr].slice(0, 60);
-      saveLocalPhotos(next);
-      return next;
-    });
+      await setDoc(doc(db, "photos", photoId), {
+        placeId: selected.id,
+        placeName: selected.name,
+        imageUrl,
+        storagePath,
+        status: "approved",
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      setLocalPhotosById((prev) => {
+        const next = { ...prev };
+        const arr = Array.isArray(next[selected.id]) ? next[selected.id] : [];
+
+        next[selected.id] = [
+          {
+            src: imageUrl,
+            ts: Date.now(),
+            pending: false,
+          },
+          ...arr,
+        ].slice(0, 60);
+
+        saveLocalPhotos(next);
+        return next;
+      });
+
+      setSelected((prev) => {
+        if (!prev) return prev;
+
+        return {
+          ...prev,
+          approvedPhotos: [
+            {
+              id: photoId,
+              src: imageUrl,
+              ts: Date.now(),
+            },
+            ...(Array.isArray(prev.approvedPhotos) ? prev.approvedPhotos : []),
+          ],
+        };
+      });
+
+      setPlaces((prev) =>
+        prev.map((place) => {
+          if (place.id !== selected.id) return place;
+
+          return {
+            ...place,
+            approvedPhotos: [
+              {
+                id: photoId,
+                src: imageUrl,
+                ts: Date.now(),
+              },
+              ...(Array.isArray(place.approvedPhotos) ? place.approvedPhotos : []),
+            ],
+          };
+        })
+      );
+
+      alert("Photo submitted.");
+    } catch (err) {
+      console.error("Photo upload failed:", err);
+      alert("Could not upload photo.");
+    } finally {
+      setUploadingPhoto(false);
+    }
   }
 
   const SearchBar = (
     <div style={styles.searchBar}>
       <span style={styles.searchIcon}>🔍</span>
+
       <input
         value={queryText}
         onChange={(e) => setQueryText(e.target.value)}
@@ -821,8 +1629,9 @@ export default function MapView() {
         placeholder="Search…"
         style={styles.searchInput}
       />
+
       {queryText && (
-        <button type="button" onClick={() => setQueryText("")} style={styles.clearX} title="Clear">
+        <button type="button" onClick={() => setQueryText("")} style={styles.clearX}>
           ×
         </button>
       )}
@@ -834,11 +1643,36 @@ export default function MapView() {
       <button
         type="button"
         onClick={handleUseMyLocation}
-        style={styles.locationBtn}
+        style={{
+          ...styles.locationBtn,
+          ...(nearMeOnly ? styles.locationBtnActive : null),
+        }}
         disabled={locatingUser}
       >
-        {locatingUser ? "Finding location..." : "Use My Location"}
+        {locatingUser ? "Starting..." : nearMeOnly ? "Near Me On" : "Use Location / Near Me"}
       </button>
+
+      {userLocation && (
+        <select
+          value={nearMeRadiusKm}
+          onChange={(e) => {
+            const nextRadius = Number(e.target.value);
+            setNearMeRadiusKm(nextRadius);
+
+            if (nearMeOnly && userLocation) {
+              fitNearMeOnce(userLocation.lat, userLocation.lng, nextRadius);
+            }
+          }}
+          style={styles.radiusSelect}
+        >
+          <option value="1">1 km</option>
+          <option value="3">3 km</option>
+          <option value="5">5 km</option>
+          <option value="10">10 km</option>
+          <option value="25">25 km</option>
+          <option value="50">50 km</option>
+        </select>
+      )}
 
       {userLocation && (
         <button type="button" onClick={clearUserLocation} style={styles.locationClearBtn}>
@@ -851,16 +1685,17 @@ export default function MapView() {
   const LocationStatus = userLocationError ? (
     <div style={styles.locationError}>{userLocationError}</div>
   ) : userLocation ? (
-    <div style={styles.locationSuccess}>Using your current location for this session only.</div>
+    <div style={styles.locationSuccess}>{nearMeOnly ? "Near Me is on." : "Location found."}</div>
   ) : null;
 
   const FiltersAndResults = (
     <>
       <div style={styles.dropdownHeader}>
         <div>
-          Results <span style={styles.count}>({filtered.length})</span>
+          Results <span style={styles.count}>({filteredResults.length})</span>
         </div>
-        <button type="button" onClick={() => setSearchOpen(false)} style={styles.closeDropBtn} title="Close">
+
+        <button type="button" onClick={() => setSearchOpen(false)} style={styles.closeDropBtn}>
           ✕
         </button>
       </div>
@@ -870,20 +1705,25 @@ export default function MapView() {
         {LocationStatus}
 
         <div style={{ ...styles.filterSectionTitle, marginTop: 10 }}>Search by</div>
+
         <div style={styles.modeRow}>
           {[
             ["all", "All"],
             ["restaurant", "Restaurant"],
             ["region", "City/Region"],
-            ["reviews", "Reviews"],
+            ["dishreview", "Dish Reviews"],
           ].map(([val, label]) => {
             const active = searchMode === val;
+
             return (
               <button
                 key={val}
                 type="button"
                 onClick={() => setSearchMode(val)}
-                style={{ ...styles.modeBtn, ...(active ? styles.modeBtnActive : null) }}
+                style={{
+                  ...styles.modeBtn,
+                  ...(active ? styles.modeBtnActive : null),
+                }}
               >
                 {label}
               </button>
@@ -892,26 +1732,38 @@ export default function MapView() {
         </div>
 
         <div style={{ ...styles.filterSectionTitle, marginTop: 10 }}>Category</div>
+
         <div style={styles.chipsRow}>
           {[
             ["veggie", "Veggie"],
             ["vegan", "Vegan-friendly"],
           ].map(([val, label]) => {
             const active = activeCategories.includes(val);
+
             return (
               <button
                 key={val}
                 type="button"
                 onClick={() => toggleCategory(val)}
-                style={{ ...styles.chip, ...(active ? styles.chipActive : null) }}
+                style={{
+                  ...styles.chip,
+                  ...(active ? styles.chipActive : null),
+                }}
               >
                 {label}
               </button>
             );
           })}
 
-          {activeCategories.length > 0 && (
-            <button type="button" onClick={() => setActiveCategories([])} style={styles.clearFiltersBtn}>
+          {(activeCategories.length > 0 || nearMeOnly) && (
+            <button
+              type="button"
+              onClick={() => {
+                setActiveCategories([]);
+                setNearMeOnly(false);
+              }}
+              style={styles.clearFiltersBtn}
+            >
               Clear
             </button>
           )}
@@ -919,33 +1771,19 @@ export default function MapView() {
       </div>
 
       <div style={styles.resultsList}>
-        {filtered.length === 0 ? (
-          <div style={styles.empty}>No matches.</div>
-        ) : (
-          filtered.slice(0, 200).map((p) => (
-            <button key={p.id} type="button" style={styles.resultItem} onClick={() => selectPlace(p)}>
-              <div style={styles.resultTop}>
-                <div style={styles.resultName}>{p.name}</div>
-                <div style={styles.resultBadge}>{p._label || ""}</div>
-              </div>
-              {p.location && <div style={styles.resultAddr}>{p.location}</div>}
-              {searchMode === "reviews" && Array.isArray(p.reviews) && p.reviews.length > 0 && (
-                <div style={styles.resultReviewPreview}>
-                  {p.reviews[0]?.text || ""}
-                </div>
-              )}
-            </button>
-          ))
-        )}
+        <ResultsList
+          filteredResults={filteredResults}
+          searchMode={searchMode}
+          onSelect={selectPlace}
+        />
       </div>
     </>
   );
 
   const mobileSheetStyle = useMemo(() => {
-    const t = `translateY(${sheetY}px)`;
     return {
       ...styles.mobileSheet,
-      transform: t,
+      transform: `translateY(${sheetY}px)`,
       transition: dragging ? "none" : "transform 220ms cubic-bezier(0.2, 0.9, 0.2, 1)",
       touchAction: "none",
     };
@@ -955,17 +1793,20 @@ export default function MapView() {
     <div style={styles.detailTabsRow}>
       {[
         ["overview", "Overview"],
-        ["menu", "Menu"],
-        ["reviews", "Reviews"],
+        ["dishreview", "Dish Review"],
         ["photos", "Photos"],
       ].map(([key, label]) => {
         const active = detailTab === key;
+
         return (
           <button
             key={key}
             type="button"
             onClick={() => setDetailTab(key)}
-            style={{ ...styles.detailTabBtn, ...(active ? styles.detailTabBtnActive : null) }}
+            style={{
+              ...styles.detailTabBtn,
+              ...(active ? styles.detailTabBtnActive : null),
+            }}
           >
             {label}
           </button>
@@ -1005,7 +1846,7 @@ export default function MapView() {
 
             return (
               <div style={styles.detailRow}>
-                <div style={styles.detailKey}>Info</div>
+                <div style={styles.detailKey}>Dish Rating</div>
                 <div style={styles.detailVal}>
                   {displayRating != null ? `${displayRating.toFixed(1)} ★` : "— ★"}
                   {` (${displayCount})`}
@@ -1029,6 +1870,13 @@ export default function MapView() {
             </div>
           )}
 
+          {selected.about && (
+            <div style={styles.detailRow}>
+              <div style={styles.detailKey}>About</div>
+              <div style={styles.detailVal}>{selected.about}</div>
+            </div>
+          )}
+
           <div style={styles.detailActionsRow}>
             {selected.url ? (
               <a href={selected.url} target="_blank" rel="noreferrer" style={styles.detailPrimaryBtn}>
@@ -1038,113 +1886,281 @@ export default function MapView() {
               <div style={{ ...styles.detailPrimaryBtn, opacity: 0.5 }}>No link</div>
             )}
 
-            {isMobile ? (
-              <button type="button" style={styles.detailBtn} onClick={goBackToSearch}>
-                Close
-              </button>
-            ) : (
-              <button type="button" style={styles.detailBtn} onClick={() => setSelected(null)}>
-                Close
-              </button>
-            )}
-          </div>
-        </>
-      )}
+            <button
+              type="button"
+              style={styles.reportInlineBtn}
+              onClick={() => openReportPlace(selected)}
+            >
+              Report
+            </button>
 
-      {detailTab === "menu" && (
-        <>
-          <div style={styles.sectionTitle}>Menu</div>
-          {selected.menuUrl && !menuFailed ? (
-            <>
-              <div style={styles.menuWrap} onClick={() => openViewer(selected.menuUrl)} role="button" tabIndex={0}>
-                <img
-                  src={selected.menuUrl}
-                  alt="Menu"
-                  style={styles.menuImg}
-                  onError={() => setMenuFailed(true)}
-                  loading="lazy"
-                  referrerPolicy="no-referrer"
-                />
-              </div>
-              <div style={styles.imageLinkHint}>Tap to zoom</div>
-            </>
-          ) : (
-            <div style={styles.placeholderBox}>
-              <div style={styles.placeholderTitle}>Menu image goes here</div>
-              <div style={styles.placeholderText}>
-                Add a <b>menu</b> / <b>menu url</b> column with a <b>direct</b> image link (or public Drive/Dropbox).
-              </div>
-            </div>
-          )}
-        </>
-      )}
-
-      {detailTab === "reviews" && (
-        <>
-          <div style={styles.sectionTitleRow}>
-            <div style={styles.sectionTitle}>Reviews</div>
-            <button type="button" style={styles.addReviewBtn} onClick={() => setAddingReview((v) => !v)}>
-              + Add review
+            <button type="button" style={styles.detailBtn} onClick={closeSelectedPlace}>
+              Close
             </button>
           </div>
 
-          {addingReview && (
+          <div style={styles.detailDisclaimer}>
+            Information on this map may not be 100 percent accurate, so please confirm with the
+            restaurant directly when possible.
+          </div>
+        </>
+      )}
+
+      {detailTab === "dishreview" && (
+        <>
+          <div style={styles.sectionTitleRow}>
+            <div style={styles.sectionTitle}>Dish Review</div>
+
+            <button
+              type="button"
+              style={styles.addReviewBtn}
+              onClick={() => setAddingDishReview((v) => !v)}
+            >
+              + Add Dish Review
+            </button>
+          </div>
+
+          {addingDishReview && (
             <div style={styles.addReviewCard}>
-              <div style={styles.addReviewGrid}>
+              {savedDishOptions.length > 0 && (
+                <>
+                  <div style={styles.savedDishLabel}>Saved dishes</div>
+
+                  <div style={styles.savedDishWrap}>
+                    {savedDishOptions.map((d) => (
+                      <button
+                        key={d.name.toLowerCase()}
+                        type="button"
+                        style={styles.savedDishChip}
+                        onClick={() =>
+                          setNewDishReview((p) => ({
+                            ...p,
+                            dishName: d.name,
+                            dishType: d.type || p.dishType,
+                          }))
+                        }
+                      >
+                        {d.name}
+                      </button>
+                    ))}
+                  </div>
+                </>
+              )}
+
+              <div style={styles.addReviewGridResponsive}>
                 <input
-                  value={newReview.author}
-                  onChange={(e) => setNewReview((p) => ({ ...p, author: e.target.value }))}
-                  placeholder="Your name (optional)"
+                  value={newDishReview.name}
+                  onChange={(e) =>
+                    setNewDishReview((p) => ({
+                      ...p,
+                      name: e.target.value,
+                    }))
+                  }
+                  placeholder="Your name"
                   style={styles.addInput}
                 />
+
                 <input
-                  value={newReview.rating}
-                  onChange={(e) => setNewReview((p) => ({ ...p, rating: e.target.value }))}
-                  placeholder="Rating 0–5 (optional)"
-                  inputMode="decimal"
+                  value={newDishReview.dishName}
+                  onChange={(e) =>
+                    setNewDishReview((p) => ({
+                      ...p,
+                      dishName: e.target.value,
+                    }))
+                  }
+                  placeholder="Dish name"
                   style={styles.addInput}
                 />
               </div>
+
+              <div style={styles.addReviewGridResponsive}>
+                <select
+                  value={newDishReview.rating}
+                  onChange={(e) =>
+                    setNewDishReview((p) => ({
+                      ...p,
+                      rating: e.target.value,
+                    }))
+                  }
+                  style={styles.addInput}
+                >
+                  <option value="0">Dish rating: 0</option>
+                  <option value="1">Dish rating: 1</option>
+                  <option value="2">Dish rating: 2</option>
+                  <option value="3">Dish rating: 3</option>
+                  <option value="4">Dish rating: 4</option>
+                  <option value="5">Dish rating: 5</option>
+                </select>
+
+                <select
+                  value={newDishReview.dishType}
+                  onChange={(e) =>
+                    setNewDishReview((p) => ({
+                      ...p,
+                      dishType: e.target.value,
+                    }))
+                  }
+                  style={styles.addInput}
+                >
+                  <option value="Vegetarian">Vegetarian</option>
+                  <option value="Vegan">Vegan</option>
+                </select>
+              </div>
+
               <textarea
-                value={newReview.text}
-                onChange={(e) => setNewReview((p) => ({ ...p, text: e.target.value }))}
-                placeholder="Write your review…"
-                rows={3}
+                value={newDishReview.text}
+                onChange={(e) =>
+                  setNewDishReview((p) => ({
+                    ...p,
+                    text: e.target.value,
+                  }))
+                }
+                placeholder="Write your dish review…"
+                rows={4}
                 style={styles.addTextarea}
               />
+
+              <div style={styles.dishPhotoUploadBox}>
+                <input
+                  ref={dishReviewPhotoInputRef}
+                  type="file"
+                  accept="image/*"
+                  style={{ display: "none" }}
+                  onChange={(e) => {
+                    onDishReviewPhotoSelected(e.target.files);
+                    e.target.value = "";
+                  }}
+                />
+
+                <div style={styles.dishPhotoUploadText}>
+                  Food photo <span style={{ opacity: 0.65 }}>(optional, one photo only)</span>
+                </div>
+
+                {newDishReviewPhotoPreview ? (
+                  <div style={styles.dishPhotoPreviewWrap}>
+                    <img
+                      src={newDishReviewPhotoPreview}
+                      alt="Food preview"
+                      style={styles.dishPhotoPreviewImg}
+                    />
+
+                    <button
+                      type="button"
+                      style={styles.removeDishPhotoBtn}
+                      onClick={clearDishReviewPhoto}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    style={styles.chooseDishPhotoBtn}
+                    onClick={() => dishReviewPhotoInputRef.current?.click()}
+                  >
+                    + Add Food Photo
+                  </button>
+                )}
+              </div>
+
               <div style={styles.addReviewActions}>
-                <button type="button" style={styles.addCancelBtn} onClick={() => setAddingReview(false)}>
+                <button
+                  type="button"
+                  style={styles.addCancelBtn}
+                  onClick={() => {
+                    setAddingDishReview(false);
+                    clearDishReviewPhoto();
+                  }}
+                >
                   Cancel
                 </button>
-                <button type="button" style={styles.addSubmitBtn} onClick={submitReview} disabled={submittingReview}>
-                  {submittingReview ? "Posting..." : "Post"}
+
+                <button
+                  type="button"
+                  style={styles.addSubmitBtn}
+                  onClick={submitDishReview}
+                  disabled={submittingDishReview}
+                >
+                  {submittingDishReview ? "Submitting..." : "Submit Review"}
                 </button>
               </div>
-              <div style={styles.addReviewHint}>Reviews are submitted publicly and appear after approval.</div>
-              {reviewMessage && <div style={styles.reviewMessage}>{reviewMessage}</div>}
             </div>
           )}
 
-          {!addingReview && reviewMessage && (
-            <div style={styles.reviewMessageStandalone}>{reviewMessage}</div>
-          )}
-
-          {selected.reviews && selected.reviews.length > 0 ? (
+          {combinedDishReviews.length > 0 ? (
             <div style={styles.reviewsList}>
-              {selected.reviews.slice(0, 50).map((r, idx) => (
-                <div key={r.id || idx} style={styles.reviewCard}>
-                  <div style={styles.reviewTop}>
-                    <div style={styles.reviewAuthor}>{r.author || "Anonymous"}</div>
-                    <div style={styles.reviewRating}>{r.rating != null ? `${r.rating}★` : ""}</div>
+              {combinedDishReviews.slice(0, 50).map((item) => {
+                const localKey = `${selected.id}-${
+                  item.rawId || item.id || item.dishName || item.text || "review"
+                }`;
+
+                const flagState = flaggedReviewIds[localKey];
+
+                return (
+                  <div key={item.id} style={styles.reviewCard}>
+                    <div style={styles.reviewHeaderRow}>
+                      <div style={styles.reviewMain}>
+                        {item.dishName ? <div style={styles.dishName}>{item.dishName}</div> : null}
+
+                        <div style={styles.reviewMetaRow}>
+                          {item.dishType ? (
+                            <div style={styles.dishTypeBadge(item.dishType)}>
+                              {item.dishType}
+                            </div>
+                          ) : null}
+
+                          {item.author ? <div style={styles.reviewAuthor}>{item.author}</div> : null}
+                        </div>
+                      </div>
+
+                      <div style={styles.reviewRatingBig}>
+                        {item.rating != null && item.rating !== "" ? `${item.rating}★` : ""}
+                      </div>
+                    </div>
+
+                    {item.text ? <div style={styles.reviewText}>{item.text}</div> : null}
+
+                    {item.dishPhotoUrl ? (
+                      <button
+                        type="button"
+                        style={styles.reviewPhotoBtn}
+                        onClick={() => openViewer(item.dishPhotoUrl)}
+                      >
+                        <img
+                          src={item.dishPhotoUrl}
+                          alt={item.dishName || "Dish photo"}
+                          style={styles.reviewPhotoImg}
+                          loading="lazy"
+                          referrerPolicy="no-referrer"
+                        />
+                      </button>
+                    ) : null}
+
+                    <div style={styles.reviewActionsRow}>
+                      {flagState === "done" ? (
+                        <div style={styles.flaggedPill}>Flagged</div>
+                      ) : (
+                        <button
+                          type="button"
+                          style={{
+                            ...styles.reportMiniBtn,
+                            ...(flagState === "sending" ? styles.reportMiniBtnSending : null),
+                          }}
+                          onClick={() => flagReview(selected, item)}
+                          disabled={flagState === "sending"}
+                        >
+                          {flagState === "sending" ? "Flagging..." : "Flag"}
+                        </button>
+                      )}
+                    </div>
                   </div>
-                  <div style={styles.reviewText}>{r.text}</div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           ) : (
             <div style={styles.placeholderBox}>
-              <div style={styles.placeholderTitle}>No approved reviews yet</div>
-              <div style={styles.placeholderText}>Be the first to submit one.</div>
+              <div style={styles.placeholderTitle}>No dish reviews yet</div>
+              <div style={styles.placeholderText}>Dish reviews will appear here.</div>
             </div>
           )}
         </>
@@ -1155,15 +2171,19 @@ export default function MapView() {
           <div style={styles.sectionTitleRow}>
             <div style={styles.sectionTitle}>Photos</div>
 
-            <button type="button" style={styles.addPhotoBtn} onClick={() => fileInputRef.current?.click()}>
-              + Upload
+            <button
+              type="button"
+              style={styles.addPhotoBtn}
+              onClick={() => fileInputRef.current?.click()}
+              disabled={uploadingPhoto}
+            >
+              {uploadingPhoto ? "Uploading..." : "+ Upload Photo"}
             </button>
 
             <input
               ref={fileInputRef}
               type="file"
               accept="image/*"
-              multiple
               style={{ display: "none" }}
               onChange={(e) => {
                 const files = e.target.files;
@@ -1174,14 +2194,17 @@ export default function MapView() {
           </div>
 
           {(() => {
+            const approvedArr = selected ? selected.approvedPhotos || [] : [];
+            const approvedSrcSet = new Set(approvedArr.map((p) => String(p.src || "")));
             const localArr = selected ? localPhotosById[selected.id] || [] : [];
-            const combined = [...(selected.photoUrl ? [{ src: selected.photoUrl, ts: 0 }] : []), ...localArr];
+            const localPendingOnly = localArr.filter((p) => !approvedSrcSet.has(String(p.src || "")));
+            const combined = [...approvedArr, ...localPendingOnly];
 
             if (combined.length === 0) {
               return (
                 <div style={styles.placeholderBox}>
                   <div style={styles.placeholderTitle}>No photos yet</div>
-                  <div style={styles.placeholderText}>Add some with “Upload”. Saved on this device only for now.</div>
+                  <div style={styles.placeholderText}>Upload a photo to share it here.</div>
                 </div>
               );
             }
@@ -1189,8 +2212,15 @@ export default function MapView() {
             return (
               <div style={styles.galleryGrid}>
                 {combined.slice(0, 60).map((ph, idx) => (
-                  <button key={idx} type="button" style={styles.galleryItemBtn} onClick={() => openViewer(ph.src)}>
-                    <img src={ph.src} alt="Photo" style={styles.galleryImg} loading="lazy" />
+                  <button
+                    key={ph.id || idx}
+                    type="button"
+                    style={styles.galleryItemBtn}
+                    onClick={() => openViewer(ph.src)}
+                  >
+                    <div style={{ position: "relative" }}>
+                      <img src={ph.src} alt="Photo" style={styles.galleryImg} loading="lazy" />
+                    </div>
                   </button>
                 ))}
               </div>
@@ -1203,6 +2233,7 @@ export default function MapView() {
 
   const PlaceDetailCard = selected ? (
     <div
+      ref={detailCardRef}
       style={
         isMobile
           ? {
@@ -1227,15 +2258,29 @@ export default function MapView() {
         ) : (
           <div style={styles.heroPlaceholder}>
             <div style={styles.heroPlaceholderTitle}>Photo</div>
+
             <div style={styles.heroPlaceholderText}>
-              Add a “photo / photo url” column with a <b>direct</b> image link (or public Drive/Dropbox).
+              No photo found or the link is not a direct image URL.
             </div>
+
+            {selected._debugPhotoRaw ? (
+              <div
+                style={{
+                  fontSize: 11,
+                  opacity: 0.9,
+                  marginTop: 8,
+                  wordBreak: "break-all",
+                }}
+              >
+                Raw photo value: {String(selected._debugPhotoRaw)}
+              </div>
+            ) : null}
           </div>
         )}
 
         {isMobile && (
-          <button type="button" style={styles.heroBackBtn} onClick={goBackToSearch}>
-            ← Close
+          <button type="button" style={styles.heroCloseBtn} onClick={closeSelectedPlace}>
+            Close
           </button>
         )}
       </div>
@@ -1245,6 +2290,7 @@ export default function MapView() {
           <div style={styles.detailTitle}>{selected.name}</div>
           <div style={styles.detailBadge}>{selected._label || ""}</div>
         </div>
+
         <div style={styles.detailSub}>
           {selected.city ? selected.city : " "}
           {selected.category ? ` • ${selected.category}` : ""}
@@ -1259,7 +2305,16 @@ export default function MapView() {
   return (
     <div style={styles.page}>
       <style>{`
-        .leaflet-tile { filter: saturate(1.15) contrast(1.05) brightness(1.02); }
+        @keyframes veggieFadeInUp {
+          from { opacity: 0; transform: translateY(6px); }
+          to { opacity: 1; transform: translateY(0); }
+        }
+
+        @keyframes veggiePulse {
+          0% { transform: scale(1); }
+          50% { transform: scale(0.97); }
+          100% { transform: scale(1); }
+        }
       `}</style>
 
       {viewerOpen && (
@@ -1268,7 +2323,9 @@ export default function MapView() {
           onClick={closeViewer}
           onWheel={(e) => {
             e.preventDefault();
+
             const delta = e.deltaY > 0 ? -0.1 : 0.1;
+
             setViewerScale((s) => Math.min(4, Math.max(1, +(s + delta).toFixed(2))));
           }}
         >
@@ -1291,7 +2348,9 @@ export default function MapView() {
             >
               −
             </button>
+
             <div style={{ fontWeight: 900, opacity: 0.9 }}>{Math.round(viewerScale * 100)}%</div>
+
             <button
               type="button"
               style={styles.viewerBtn}
@@ -1317,15 +2376,193 @@ export default function MapView() {
         </div>
       )}
 
+      {reportOpen && (
+        <div style={styles.reportOverlay} onClick={closeReportIssue}>
+          <div style={styles.reportModal} onClick={(e) => e.stopPropagation()}>
+            <div style={styles.reportHeader}>
+              <div style={styles.reportTitle}>Report</div>
+
+              <button type="button" style={styles.reportCloseBtn} onClick={closeReportIssue}>
+                ✕
+              </button>
+            </div>
+
+            <div style={styles.reportTargetBox}>
+              <div style={styles.reportTargetText}>
+                <strong>{reportTarget.placeName}</strong>
+              </div>
+            </div>
+
+            <div style={styles.googleFormField}>
+              <label style={styles.googleFormLabel}>Name</label>
+
+              <input
+                value={reportForm.name}
+                onChange={(e) => setReportForm((p) => ({ ...p, name: e.target.value }))}
+                placeholder="Your answer"
+                style={styles.googleFormInput}
+              />
+            </div>
+
+            <div style={styles.googleFormField}>
+              <label style={styles.googleFormLabel}>What changed?</label>
+
+              <select
+                value={reportForm.category}
+                onChange={(e) => setReportForm((p) => ({ ...p, category: e.target.value }))}
+                style={styles.googleFormInput}
+              >
+                <option value="location_changed">Location changed</option>
+                <option value="closed">Closed</option>
+                <option value="general_review">General review</option>
+                <option value="other">Other</option>
+              </select>
+            </div>
+
+            <div style={styles.googleFormField}>
+              <label style={styles.googleFormLabel}>Details</label>
+
+              <textarea
+                value={reportForm.message}
+                onChange={(e) => setReportForm((p) => ({ ...p, message: e.target.value }))}
+                placeholder="Your answer"
+                rows={5}
+                style={styles.googleFormTextarea}
+              />
+            </div>
+
+            {reportMessage ? <div style={styles.reviewMessage}>{reportMessage}</div> : null}
+
+            <div style={styles.reportActions}>
+              <button type="button" style={styles.addCancelBtn} onClick={closeReportIssue}>
+                Cancel
+              </button>
+
+              <button
+                type="button"
+                style={styles.addSubmitBtn}
+                onClick={submitReportIssue}
+                disabled={submittingReport}
+              >
+                {submittingReport ? "Sending..." : "Send"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {legendOpen && (
+        <div style={styles.reportOverlay} onClick={() => setLegendOpen(false)}>
+          <div style={styles.aboutModal} onClick={(e) => e.stopPropagation()}>
+            <div style={styles.reportHeader}>
+              <div style={styles.reportTitle}>Map Key</div>
+
+              <button
+                type="button"
+                style={styles.reportCloseBtn}
+                onClick={() => setLegendOpen(false)}
+              >
+                ✕
+              </button>
+            </div>
+
+            <div style={styles.legendText}>
+              <div style={styles.legendItem}>
+                <div style={{ ...styles.legendDot, background: "#f4c542" }} />
+
+                <div>
+                  <div style={styles.legendTitle}>Veggie Exclusive</div>
+                  <div style={styles.legendDesc}>
+                    This means the restaurant is fully vegetarian or fully vegan. It is not mainly a
+                    meat-based restaurant.
+                  </div>
+                </div>
+              </div>
+
+              <div style={styles.legendItem}>
+                <div style={{ ...styles.legendDot, background: "#2e7d32" }} />
+
+                <div>
+                  <div style={styles.legendTitle}>Vegan-Friendly</div>
+                  <div style={styles.legendDesc}>
+                    This means the restaurant is not fully vegetarian or vegan, but it has vegan or
+                    vegetarian options available.
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {aboutOpen && (
+        <div style={styles.reportOverlay} onClick={() => setAboutOpen(false)}>
+          <div style={styles.aboutModal} onClick={(e) => e.stopPropagation()}>
+            <div style={styles.reportHeader}>
+              <div style={styles.reportTitle}>About HellasVeg</div>
+
+              <button
+                type="button"
+                style={styles.reportCloseBtn}
+                onClick={() => setAboutOpen(false)}
+              >
+                ✕
+              </button>
+            </div>
+
+            <div style={styles.aboutText}>
+              HellasVeg works to support and promote vegetarian and vegan living in Greece. This map
+              is meant to help people find vegan and vegetarian food options more easily and share
+              dish experiences with others.
+              <br />
+              <br />
+              This map was developed in collaboration with students from Worcester Polytechnic
+              Institute: Drew Ortlieb, Mason Affricano, Anjolina Ortiz, and Tyler Herland.
+            </div>
+
+            <a href={HELLASVEG_WEBSITE} target="_blank" rel="noreferrer" style={styles.aboutLink}>
+              Visit HellasVeg Website →
+            </a>
+          </div>
+        </div>
+      )}
+
       {!isMobile && (
         <div ref={topUIRef} style={styles.topUI} onClick={(e) => e.stopPropagation()}>
-          <div style={styles.searchRow}>{SearchBar}</div>
+          <div style={styles.topBarRow}>
+            <div style={styles.searchRow}>{SearchBar}</div>
+
+            {!searchOpen && (
+              <>
+                <button type="button" style={styles.keyBtn} onClick={() => setLegendOpen(true)}>
+                  Map Key
+                </button>
+
+                <button type="button" style={styles.aboutBtn} onClick={() => setAboutOpen(true)}>
+                  About HellasVeg
+                </button>
+              </>
+            )}
+          </div>
+
           {searchOpen && !selected && <div style={styles.dropdownPanel}>{FiltersAndResults}</div>}
         </div>
       )}
 
       {isMobile && !selected && (
         <div ref={topUIRef} style={styles.mobileOverlay} onClick={(e) => e.stopPropagation()}>
+          {!searchOpen && (
+            <div style={styles.mobileTopLeftWrap}>
+              <button type="button" style={styles.mobileKeyBtn} onClick={() => setLegendOpen(true)}>
+                Map Key
+              </button>
+
+              <button type="button" style={styles.mobileAboutBtn} onClick={() => setAboutOpen(true)}>
+                About HellasVeg
+              </button>
+            </div>
+          )}
+
           {!searchOpen && (
             <div
               style={{
@@ -1381,9 +2618,14 @@ export default function MapView() {
           ref={mapRef}
           center={[37.9838, 23.7275]}
           zoom={7}
-          minZoom={6}
+          minZoom={3}
           maxZoom={18}
           zoomControl={false}
+          preferCanvas={true}
+          zoomSnap={0.5}
+          zoomDelta={0.5}
+          wheelPxPerZoomLevel={120}
+          bounceAtZoomLimits={false}
           style={{ height: "100%", width: "100%" }}
         >
           <ZoomControl position="topright" />
@@ -1391,84 +2633,61 @@ export default function MapView() {
           <TileLayer
             attribution="Tiles © Esri"
             url="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
+            maxNativeZoom={18}
+            maxZoom={18}
           />
+
           <TileLayer
             attribution="Labels © Esri"
             url="https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}"
             pane="overlayPane"
+            maxNativeZoom={18}
+            maxZoom={18}
           />
 
-          {userLocation && <RecenterMap center={[userLocation.lat, userLocation.lng]} zoom={14} />}
-
           {userLocation && (
-            <Marker position={[userLocation.lat, userLocation.lng]} icon={userLocationIcon}>
-              <Popup>
-                <div style={{ minWidth: 160 }}>
-                  <div style={{ fontWeight: 900, fontSize: 14 }}>Your location</div>
-                  <div style={{ marginTop: 8, fontSize: 12, opacity: 0.9 }}>
-                    Used only for this session.
-                  </div>
-                </div>
-              </Popup>
-            </Marker>
-          )}
-
-          <MarkerClusterGroup
-            ref={clusterRef}
-            chunkedLoading
-            spiderfyOnMaxZoom={false}
-            showCoverageOnHover={false}
-            removeOutsideVisibleBounds={false}
-            maxClusterRadius={40}
-            disableClusteringAtZoom={17}
-            iconCreateFunction={makeClusterIcon}
-          >
-            {filtered.map((p) => (
-              <Marker
-                key={p.id}
-                position={[p.lat, p.lng]}
-                icon={iconsByLabel[p._label] ?? iconsByLabel[""]}
-                eventHandlers={{ click: () => selectPlace(p) }}
-                ref={(ref) => {
-                  if (ref) markerRefs.current[p.id] = ref;
-                }}
-              >
+            <>
+              <Marker position={[userLocation.lat, userLocation.lng]} icon={userLocationIcon}>
                 <Popup>
-                  <div style={{ minWidth: 220 }}>
-                    <div style={{ fontWeight: 900, fontSize: 14 }}>{p.name}</div>
-                    {p.location && <div style={{ marginTop: 8, fontSize: 12, opacity: 0.9 }}>{p.location}</div>}
-                    {(!selected || selected.id !== p.id) && (
-                      <div style={{ marginTop: 10 }}>
-                        <button
-                          type="button"
-                          style={{
-                            border: "none",
-                            background: "transparent",
-                            color: "#2e7d32",
-                            fontWeight: 900,
-                            padding: 0,
-                            cursor: "pointer",
-                          }}
-                          onClick={() => selectPlace(p)}
-                        >
-                          Open details →
-                        </button>
-                      </div>
-                    )}
+                  <div style={{ minWidth: 160 }}>
+                    <div style={{ fontWeight: 900, fontSize: 14 }}>Your location</div>
+
+                    <div style={{ marginTop: 8, fontSize: 12, opacity: 0.9 }}>
+                      Used only for this session.
+                    </div>
                   </div>
                 </Popup>
               </Marker>
-            ))}
-          </MarkerClusterGroup>
+
+              {nearMeOnly && (
+                <Circle
+                  center={[userLocation.lat, userLocation.lng]}
+                  radius={nearMeRadiusKm * 1000}
+                  interactive={false}
+                  pathOptions={{
+                    color: "#2563eb",
+                    fillColor: "#2563eb",
+                    fillOpacity: 0.08,
+                    weight: 1.5,
+                  }}
+                />
+              )}
+            </>
+          )}
+
+          <MarkerLayer
+            places={filteredMapPlaces}
+            iconsByLabel={iconsByLabel}
+            selectedId={selected?.id || null}
+            onSelect={selectPlace}
+            markerRefs={markerRefs}
+            clusterRef={clusterRef}
+          />
         </MapContainer>
       </div>
     </div>
   );
 }
-
-/* -----------------------------
-   Styles
------------------------------ */
 
 const styles = {
   page: {
@@ -1478,18 +2697,29 @@ const styles = {
     overflow: "hidden",
     background: "#f6faf6",
   },
-  mapWrap: { position: "absolute", inset: 0 },
-
+  mapWrap: {
+    position: "absolute",
+    inset: 0,
+  },
   topUI: {
     position: "absolute",
     zIndex: 2000,
     top: 12,
     left: 12,
-    right: "auto",
-    width: "min(440px, calc(100vw - 24px))",
+    right: 12,
+    width: "min(720px, calc(100vw - 24px))",
   },
-  searchRow: { display: "flex", gap: 10, alignItems: "center" },
-
+  topBarRow: {
+    display: "flex",
+    gap: 10,
+    alignItems: "center",
+  },
+  searchRow: {
+    display: "flex",
+    gap: 10,
+    alignItems: "center",
+    flex: 1,
+  },
   searchBar: {
     flex: 1,
     display: "flex",
@@ -1501,8 +2731,12 @@ const styles = {
     padding: "10px 12px",
     boxShadow: "0 10px 26px rgba(0,0,0,0.18)",
     backdropFilter: "blur(10px)",
+    minWidth: 0,
   },
-  searchIcon: { fontSize: 16, opacity: 0.75 },
+  searchIcon: {
+    fontSize: 16,
+    opacity: 0.75,
+  },
   searchInput: {
     flex: 1,
     border: "none",
@@ -1510,6 +2744,7 @@ const styles = {
     fontSize: 15,
     background: "transparent",
     color: "#0f2b16",
+    minWidth: 0,
   },
   clearX: {
     width: 28,
@@ -1519,14 +2754,78 @@ const styles = {
     background: "rgba(0,0,0,0.06)",
     cursor: "pointer",
     fontSize: 18,
-    lineHeight: "28px",
     color: "rgba(0,0,0,0.55)",
     display: "flex",
     alignItems: "center",
     justifyContent: "center",
     padding: 0,
+    lineHeight: 1,
+    flexShrink: 0,
   },
-
+  aboutBtn: {
+    border: "1px solid rgba(46,125,50,0.20)",
+    background: "rgba(255,255,255,0.95)",
+    color: "#114d1f",
+    borderRadius: 16,
+    padding: "11px 14px",
+    fontWeight: 1000,
+    cursor: "pointer",
+    boxShadow: "0 10px 26px rgba(0,0,0,0.18)",
+    backdropFilter: "blur(10px)",
+    whiteSpace: "nowrap",
+    flexShrink: 0,
+  },
+  keyBtn: {
+    border: "1px solid rgba(46,125,50,0.20)",
+    background: "rgba(255,255,255,0.95)",
+    color: "#114d1f",
+    borderRadius: 16,
+    padding: "11px 14px",
+    fontWeight: 1000,
+    cursor: "pointer",
+    boxShadow: "0 10px 26px rgba(0,0,0,0.18)",
+    backdropFilter: "blur(10px)",
+    whiteSpace: "nowrap",
+    flexShrink: 0,
+  },
+  mobileTopLeftWrap: {
+    position: "absolute",
+    top: 12,
+    left: 12,
+    right: 12,
+    pointerEvents: "auto",
+    maxWidth: "calc(100vw - 24px)",
+    display: "flex",
+    gap: 8,
+    alignItems: "center",
+    flexWrap: "wrap",
+  },
+  mobileAboutBtn: {
+    border: "1px solid rgba(46,125,50,0.20)",
+    background: "rgba(255,255,255,0.96)",
+    color: "#114d1f",
+    borderRadius: 999,
+    padding: "10px 14px",
+    fontWeight: 1000,
+    cursor: "pointer",
+    boxShadow: "0 12px 28px rgba(0,0,0,0.18)",
+    fontSize: 12,
+    maxWidth: "100%",
+    whiteSpace: "nowrap",
+  },
+  mobileKeyBtn: {
+    border: "1px solid rgba(46,125,50,0.20)",
+    background: "rgba(255,255,255,0.96)",
+    color: "#114d1f",
+    borderRadius: 999,
+    padding: "10px 14px",
+    fontWeight: 1000,
+    cursor: "pointer",
+    boxShadow: "0 12px 28px rgba(0,0,0,0.18)",
+    fontSize: 12,
+    maxWidth: "100%",
+    whiteSpace: "nowrap",
+  },
   dropdownPanel: {
     marginTop: 10,
     background: "rgba(255,255,255,0.97)",
@@ -1535,8 +2834,11 @@ const styles = {
     boxShadow: "0 14px 34px rgba(0,0,0,0.22)",
     overflow: "hidden",
     backdropFilter: "blur(10px)",
+    display: "flex",
+    flexDirection: "column",
+    maxHeight: "calc(100dvh - 110px)",
+    minHeight: 0,
   },
-
   dropdownHeader: {
     padding: "10px 12px",
     fontWeight: 1000,
@@ -1546,13 +2848,15 @@ const styles = {
     display: "flex",
     justifyContent: "space-between",
     alignItems: "center",
+    flexShrink: 0,
+    gap: 10,
   },
-
   closeDropBtn: {
     border: "none",
     background: "rgba(0,0,0,0.06)",
-    width: 32,
-    height: 32,
+    width: 40,
+    height: 40,
+    minWidth: 40,
     borderRadius: 999,
     cursor: "pointer",
     fontWeight: 1000,
@@ -1562,12 +2866,18 @@ const styles = {
     justifyContent: "center",
     padding: 0,
     lineHeight: 1,
+    fontSize: 20,
+    flexShrink: 0,
   },
-
-  count: { opacity: 0.7, fontWeight: 900 },
-
-  filterInner: { padding: 12, borderBottom: "1px solid rgba(0,0,0,0.08)" },
-
+  count: {
+    opacity: 0.7,
+    fontWeight: 900,
+  },
+  filterInner: {
+    padding: 12,
+    borderBottom: "1px solid rgba(0,0,0,0.08)",
+    flexShrink: 0,
+  },
   locationControls: {
     display: "flex",
     gap: 8,
@@ -1583,6 +2893,11 @@ const styles = {
     borderRadius: 999,
     fontWeight: 1000,
     cursor: "pointer",
+  },
+  locationBtnActive: {
+    background: "#2563eb",
+    color: "white",
+    border: "1px solid rgba(37,99,235,0.45)",
   },
   locationClearBtn: {
     border: "1px solid rgba(0,0,0,0.12)",
@@ -1611,15 +2926,34 @@ const styles = {
     border: "1px solid rgba(37,99,235,0.18)",
     color: "#1747a6",
   },
-
   filterSectionTitle: {
     fontWeight: 1000,
     fontSize: 12,
     color: "#0f2b16",
     marginBottom: 8,
   },
-
-  modeRow: { display: "flex", gap: 8, flexWrap: "wrap" },
+  nearMeRow: {
+    display: "flex",
+    gap: 8,
+    flexWrap: "wrap",
+    alignItems: "center",
+    marginBottom: 4,
+  },
+  radiusSelect: {
+    border: "1px solid rgba(0,0,0,0.12)",
+    background: "white",
+    borderRadius: 999,
+    padding: "8px 12px",
+    fontWeight: 900,
+    fontSize: 12,
+    color: "#0f2b16",
+    outline: "none",
+  },
+  modeRow: {
+    display: "flex",
+    gap: 8,
+    flexWrap: "wrap",
+  },
   modeBtn: {
     border: "1px solid rgba(46,125,50,0.20)",
     background: "rgba(255,255,255,0.92)",
@@ -1635,8 +2969,12 @@ const styles = {
     color: "white",
     border: "1px solid rgba(46,125,50,0.40)",
   },
-
-  chipsRow: { display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" },
+  chipsRow: {
+    display: "flex",
+    gap: 8,
+    flexWrap: "wrap",
+    alignItems: "center",
+  },
   chip: {
     border: "1px solid rgba(0,0,0,0.12)",
     background: "rgba(255,255,255,0.92)",
@@ -1661,25 +2999,33 @@ const styles = {
     cursor: "pointer",
     color: "#2e7d32",
   },
-
   resultsList: {
     flex: 1,
+    minHeight: 0,
     overflowY: "auto",
-    padding: 10,
+    overflowX: "hidden",
+    padding: 12,
+    paddingTop: 14,
+    paddingBottom: 18,
     display: "flex",
     flexDirection: "column",
-    gap: 10,
+    gap: 12,
     WebkitOverflowScrolling: "touch",
+    overscrollBehavior: "contain",
+    boxSizing: "border-box",
   },
-
   resultItem: {
     textAlign: "left",
     background: "white",
     border: "1px solid rgba(0,0,0,0.10)",
-    borderRadius: 16,
+    borderRadius: 18,
     padding: 14,
     cursor: "pointer",
     color: "#0f2b16",
+    width: "100%",
+    overflow: "hidden",
+    boxSizing: "border-box",
+    minHeight: 64,
   },
   resultTop: {
     display: "flex",
@@ -1688,7 +3034,12 @@ const styles = {
     alignItems: "flex-start",
     marginBottom: 6,
   },
-  resultName: { fontWeight: 1000, fontSize: 14 },
+  resultName: {
+    fontWeight: 1000,
+    fontSize: 14,
+    minWidth: 0,
+    overflowWrap: "anywhere",
+  },
   resultBadge: {
     minWidth: 44,
     textAlign: "right",
@@ -1697,8 +3048,13 @@ const styles = {
     color: "#2e7d32",
     letterSpacing: 0.5,
     lineHeight: 1,
+    flexShrink: 0,
   },
-  resultAddr: { fontSize: 12.5, opacity: 0.9 },
+  resultAddr: {
+    fontSize: 12.5,
+    opacity: 0.9,
+    overflowWrap: "anywhere",
+  },
   resultReviewPreview: {
     marginTop: 8,
     fontSize: 12,
@@ -1708,9 +3064,13 @@ const styles = {
     WebkitLineClamp: 2,
     WebkitBoxOrient: "vertical",
     overflow: "hidden",
+    overflowWrap: "anywhere",
   },
-  empty: { padding: 10, fontSize: 13, opacity: 0.75 },
-
+  empty: {
+    padding: 12,
+    fontSize: 13,
+    opacity: 0.75,
+  },
   mobileOverlay: {
     position: "absolute",
     zIndex: 2500,
@@ -1737,6 +3097,7 @@ const styles = {
     fontSize: 15,
     color: "#0f2b16",
     pointerEvents: "auto",
+    overflow: "hidden",
   },
   mobileSheet: {
     position: "absolute",
@@ -1759,6 +3120,7 @@ const styles = {
     paddingBottom: 6,
     cursor: "grab",
     background: "rgba(255,255,255,0.98)",
+    flexShrink: 0,
   },
   sheetHandle: {
     width: 54,
@@ -1768,12 +3130,12 @@ const styles = {
   },
   mobileSheetInner: {
     flex: 1,
+    minHeight: 0,
     overflow: "hidden",
     display: "flex",
     flexDirection: "column",
     paddingBottom: "calc(env(safe-area-inset-bottom) + 10px)",
   },
-
   detailCard: {
     position: "absolute",
     zIndex: 2600,
@@ -1781,12 +3143,15 @@ const styles = {
     left: 12,
     right: 12,
     maxWidth: 560,
+    maxHeight: "calc(100dvh - 24px)",
     background: "rgba(255,255,255,0.98)",
     border: "1px solid rgba(0,0,0,0.10)",
     borderRadius: 18,
     boxShadow: "0 18px 48px rgba(0,0,0,0.28)",
     overflow: "hidden",
     backdropFilter: "blur(10px)",
+    display: "flex",
+    flexDirection: "column",
   },
   detailSheet: {
     position: "absolute",
@@ -1804,8 +3169,13 @@ const styles = {
     display: "flex",
     flexDirection: "column",
   },
-
-  heroWrap: { position: "relative", width: "100%", height: 190, background: "#0b1a10", flexShrink: 0 },
+  heroWrap: {
+    position: "relative",
+    width: "100%",
+    height: 190,
+    background: "#0b1a10",
+    flexShrink: 0,
+  },
   heroImg: {
     width: "100%",
     height: "100%",
@@ -1826,10 +3196,15 @@ const styles = {
     padding: 12,
     textAlign: "center",
   },
-  heroPlaceholderTitle: { fontWeight: 1000 },
-  heroPlaceholderText: { fontSize: 12, opacity: 0.85, lineHeight: 1.35 },
-
-  heroBackBtn: {
+  heroPlaceholderTitle: {
+    fontWeight: 1000,
+  },
+  heroPlaceholderText: {
+    fontSize: 12,
+    opacity: 0.85,
+    lineHeight: 1.35,
+  },
+  heroCloseBtn: {
     position: "absolute",
     top: 10,
     left: 10,
@@ -1841,13 +3216,38 @@ const styles = {
     boxShadow: "0 10px 22px rgba(0,0,0,0.18)",
     cursor: "pointer",
   },
-
-  detailHeader: { padding: 12, borderBottom: "1px solid rgba(0,0,0,0.08)", flexShrink: 0 },
-  detailTitleRow: { display: "flex", justifyContent: "space-between", gap: 10, alignItems: "flex-start" },
-  detailTitle: { fontWeight: 1100, fontSize: 18, color: "#0f2b16" },
-  detailBadge: { fontWeight: 1100, fontSize: 20, color: "#2e7d32", lineHeight: 1 },
-  detailSub: { marginTop: 6, fontSize: 13, opacity: 0.85, color: "#0f2b16" },
-
+  detailHeader: {
+    padding: 12,
+    borderBottom: "1px solid rgba(0,0,0,0.08)",
+    flexShrink: 0,
+  },
+  detailTitleRow: {
+    display: "flex",
+    justifyContent: "space-between",
+    gap: 10,
+    alignItems: "flex-start",
+  },
+  detailTitle: {
+    fontWeight: 1100,
+    fontSize: 18,
+    color: "#0f2b16",
+    minWidth: 0,
+    overflowWrap: "anywhere",
+  },
+  detailBadge: {
+    fontWeight: 1100,
+    fontSize: 20,
+    color: "#2e7d32",
+    lineHeight: 1,
+    flexShrink: 0,
+  },
+  detailSub: {
+    marginTop: 6,
+    fontSize: 13,
+    opacity: 0.85,
+    color: "#0f2b16",
+    overflowWrap: "anywhere",
+  },
   detailTabsRow: {
     display: "flex",
     gap: 8,
@@ -1866,33 +3266,62 @@ const styles = {
     cursor: "pointer",
     color: "#0f2b16",
     whiteSpace: "nowrap",
+    flexShrink: 0,
   },
-  detailTabBtnActive: { background: "#2e7d32", color: "white", border: "1px solid rgba(46,125,50,0.45)" },
-
+  detailTabBtnActive: {
+    background: "#2e7d32",
+    color: "white",
+    border: "1px solid rgba(46,125,50,0.45)",
+  },
   detailBody: {
     padding: 12,
+    paddingBottom: 90,
     overflowY: "auto",
     WebkitOverflowScrolling: "touch",
     flex: 1,
     minHeight: 0,
   },
-
-  sectionTitle: { fontWeight: 1100, fontSize: 14, color: "#0f2b16" },
-  sectionTitleRow: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 10 },
-
+  sectionTitle: {
+    fontWeight: 1100,
+    fontSize: 14,
+    color: "#0f2b16",
+  },
+  sectionTitleRow: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+    marginBottom: 10,
+    flexWrap: "wrap",
+  },
   detailRow: {
     display: "grid",
-    gridTemplateColumns: "92px 1fr",
+    gridTemplateColumns: "minmax(72px, 92px) minmax(0, 1fr)",
     gap: 10,
     padding: "8px 0",
     borderBottom: "1px solid rgba(0,0,0,0.06)",
   },
-  detailKey: { fontWeight: 1000, fontSize: 12, opacity: 0.7 },
-  detailVal: { fontWeight: 700, fontSize: 13, color: "#0f2b16" },
-
-  detailActionsRow: { display: "flex", gap: 10, marginTop: 12 },
+  detailKey: {
+    fontWeight: 1000,
+    fontSize: 12,
+    opacity: 0.7,
+  },
+  detailVal: {
+    fontWeight: 700,
+    fontSize: 13,
+    color: "#0f2b16",
+    minWidth: 0,
+    overflowWrap: "anywhere",
+  },
+  detailActionsRow: {
+    display: "flex",
+    gap: 10,
+    marginTop: 12,
+    flexWrap: "wrap",
+  },
   detailPrimaryBtn: {
     flex: 1,
+    minWidth: 140,
     display: "inline-flex",
     alignItems: "center",
     justifyContent: "center",
@@ -1914,7 +3343,22 @@ const styles = {
     fontWeight: 1100,
     color: "#0f2b16",
   },
-
+  reportInlineBtn: {
+    padding: "8px 10px",
+    borderRadius: 999,
+    background: "rgba(220,38,38,0.08)",
+    border: "1px solid rgba(220,38,38,0.16)",
+    cursor: "pointer",
+    fontWeight: 900,
+    color: "#991b1b",
+    fontSize: 12,
+  },
+  detailDisclaimer: {
+    marginTop: 14,
+    fontSize: 11,
+    lineHeight: 1.45,
+    color: "rgba(15,43,22,0.72)",
+  },
   placeholderBox: {
     border: "1px solid rgba(46,125,50,0.18)",
     background: "rgba(46,125,50,0.07)",
@@ -1922,61 +3366,147 @@ const styles = {
     padding: 12,
     color: "#0f2b16",
   },
-  placeholderTitle: { fontWeight: 1100, marginBottom: 6 },
-  placeholderText: { fontSize: 12, opacity: 0.85, lineHeight: 1.35 },
-
-  imageLinkHint: { marginTop: 8, fontSize: 12, fontWeight: 900, color: "#2e7d32" },
-
-  menuWrap: {
-    width: "100%",
-    overflowX: "auto",
-    overflowY: "hidden",
-    borderRadius: 14,
-    border: "1px solid rgba(0,0,0,0.10)",
-    background: "#0b1a10",
-    cursor: "zoom-in",
+  placeholderTitle: {
+    fontWeight: 1100,
+    marginBottom: 6,
   },
-  menuImg: {
-    width: "auto",
-    maxWidth: "100%",
-    height: "auto",
-    display: "block",
-    borderRadius: 0,
+  placeholderText: {
+    fontSize: 12,
+    opacity: 0.85,
+    lineHeight: 1.35,
   },
-
-  reviewsList: { display: "flex", flexDirection: "column", gap: 10 },
+  reviewsList: {
+    display: "flex",
+    flexDirection: "column",
+    gap: 10,
+  },
   reviewCard: {
     border: "1px solid rgba(0,0,0,0.10)",
-    borderRadius: 14,
+    borderRadius: 18,
     padding: 12,
     background: "white",
     color: "#0f2b16",
+    overflow: "hidden",
+    boxShadow: "0 2px 10px rgba(0,0,0,0.03)",
+    animation: "veggieFadeInUp 180ms ease-out",
   },
-  reviewTop: {
+  reviewHeaderRow: {
     display: "flex",
     justifyContent: "space-between",
     gap: 10,
-    marginBottom: 6,
-    color: "#0f2b16",
+    alignItems: "flex-start",
+    marginBottom: 8,
+  },
+  reviewMain: {
+    minWidth: 0,
+    flex: 1,
   },
   reviewAuthor: {
-    fontWeight: 1100,
-    fontSize: 12,
-    opacity: 0.85,
+    fontWeight: 800,
+    fontSize: 11,
+    opacity: 0.75,
     color: "#0f2b16",
+    overflowWrap: "anywhere",
   },
-  reviewRating: {
+  reviewRatingBig: {
     fontWeight: 1100,
-    fontSize: 12,
+    fontSize: 18,
     color: "#2e7d32",
+    whiteSpace: "nowrap",
+    flexShrink: 0,
+    lineHeight: 1,
+    paddingTop: 2,
+  },
+  dishName: {
+    fontSize: 15,
+    fontWeight: 1100,
+    color: "#0f2b16",
+    marginBottom: 8,
+    overflowWrap: "anywhere",
+    lineHeight: 1.25,
+  },
+  reviewMetaRow: {
+    display: "flex",
+    alignItems: "center",
+    gap: 8,
+    flexWrap: "wrap",
+    marginBottom: 0,
   },
   reviewText: {
-    fontSize: 13,
-    lineHeight: 1.35,
+    fontSize: 14,
+    lineHeight: 1.45,
     color: "#0f2b16",
     opacity: 1,
+    overflowWrap: "anywhere",
+    marginBottom: 10,
   },
-
+  dishTypeBadge: (type) => ({
+    border: "1px solid rgba(46,125,50,0.24)",
+    background: type === "Vegan" ? "rgba(46,125,50,0.12)" : "rgba(244,197,66,0.20)",
+    color: "#114d1f",
+    fontWeight: 1000,
+    padding: "5px 10px",
+    borderRadius: 999,
+    fontSize: 11,
+    whiteSpace: "nowrap",
+    display: "inline-flex",
+    alignItems: "center",
+    lineHeight: 1.1,
+  }),
+  reviewActionsRow: {
+    display: "flex",
+    justifyContent: "flex-end",
+    marginTop: 4,
+  },
+  reportMiniBtn: {
+    border: "1px solid rgba(220,38,38,0.16)",
+    background: "rgba(220,38,38,0.08)",
+    color: "#991b1b",
+    fontWeight: 1000,
+    padding: "6px 10px",
+    borderRadius: 999,
+    cursor: "pointer",
+    fontSize: 11,
+    minWidth: 66,
+    transition: "all 140ms ease",
+  },
+  reportMiniBtnSending: {
+    opacity: 0.75,
+    cursor: "default",
+    animation: "veggiePulse 500ms ease-in-out infinite",
+  },
+  flaggedPill: {
+    border: "1px solid rgba(46,125,50,0.18)",
+    background: "rgba(46,125,50,0.10)",
+    color: "#114d1f",
+    fontWeight: 1000,
+    padding: "6px 10px",
+    borderRadius: 999,
+    fontSize: 11,
+    animation: "veggieFadeInUp 180ms ease-out",
+  },
+  savedDishLabel: {
+    fontSize: 12,
+    fontWeight: 1000,
+    color: "#0f2b16",
+    marginBottom: 8,
+  },
+  savedDishWrap: {
+    display: "flex",
+    flexWrap: "wrap",
+    gap: 8,
+    marginBottom: 12,
+  },
+  savedDishChip: {
+    border: "1px solid rgba(46,125,50,0.25)",
+    background: "rgba(46,125,50,0.08)",
+    color: "#114d1f",
+    padding: "8px 10px",
+    borderRadius: 999,
+    fontWeight: 900,
+    fontSize: 12,
+    cursor: "pointer",
+  },
   addReviewBtn: {
     border: "1px solid rgba(46,125,50,0.30)",
     background: "rgba(46,125,50,0.10)",
@@ -1993,10 +3523,17 @@ const styles = {
     padding: 12,
     background: "white",
     marginBottom: 12,
+    overflow: "visible",
   },
-  addReviewGrid: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 10 },
+  addReviewGridResponsive: {
+    display: "grid",
+    gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
+    gap: 10,
+    marginBottom: 10,
+  },
   addInput: {
     width: "100%",
+    maxWidth: "100%",
     border: "1px solid rgba(0,0,0,0.12)",
     borderRadius: 12,
     padding: "10px 12px",
@@ -2004,9 +3541,12 @@ const styles = {
     fontSize: 13,
     color: "#0f2b16",
     background: "white",
+    minWidth: 0,
+    boxSizing: "border-box",
   },
   addTextarea: {
     width: "100%",
+    maxWidth: "100%",
     border: "1px solid rgba(0,0,0,0.12)",
     borderRadius: 12,
     padding: "10px 12px",
@@ -2015,8 +3555,16 @@ const styles = {
     resize: "vertical",
     color: "#0f2b16",
     background: "white",
+    minWidth: 0,
+    boxSizing: "border-box",
   },
-  addReviewActions: { display: "flex", justifyContent: "flex-end", gap: 10, marginTop: 10 },
+  addReviewActions: {
+    display: "flex",
+    justifyContent: "flex-end",
+    gap: 10,
+    marginTop: 10,
+    flexWrap: "wrap",
+  },
   addCancelBtn: {
     border: "1px solid rgba(0,0,0,0.12)",
     background: "white",
@@ -2034,7 +3582,6 @@ const styles = {
     cursor: "pointer",
     fontWeight: 1100,
   },
-  addReviewHint: { marginTop: 8, fontSize: 12, opacity: 0.7 },
   reviewMessage: {
     marginTop: 10,
     fontSize: 12,
@@ -2044,18 +3591,73 @@ const styles = {
     border: "1px solid rgba(46,125,50,0.18)",
     color: "#114d1f",
     opacity: 1,
+    overflowWrap: "anywhere",
   },
-  reviewMessageStandalone: {
-    marginBottom: 12,
+  dishPhotoUploadBox: {
+    border: "1px solid rgba(0,0,0,0.10)",
+    background: "rgba(46,125,50,0.04)",
+    borderRadius: 14,
+    padding: 12,
+    marginTop: 10,
+    marginBottom: 10,
+  },
+  dishPhotoUploadText: {
     fontSize: 12,
-    padding: "10px 10px",
-    borderRadius: 12,
-    background: "rgba(46,125,50,0.08)",
-    border: "1px solid rgba(46,125,50,0.18)",
-    color: "#114d1f",
-    opacity: 1,
+    fontWeight: 1000,
+    color: "#0f2b16",
+    marginBottom: 10,
   },
-
+  chooseDishPhotoBtn: {
+    border: "1px solid rgba(46,125,50,0.30)",
+    background: "rgba(46,125,50,0.10)",
+    color: "#114d1f",
+    fontWeight: 1000,
+    padding: "9px 12px",
+    borderRadius: 999,
+    cursor: "pointer",
+  },
+  dishPhotoPreviewWrap: {
+    display: "flex",
+    alignItems: "center",
+    gap: 10,
+    flexWrap: "wrap",
+  },
+  dishPhotoPreviewImg: {
+    width: 92,
+    height: 92,
+    objectFit: "cover",
+    borderRadius: 14,
+    border: "1px solid rgba(0,0,0,0.10)",
+    background: "#0b1a10",
+  },
+  removeDishPhotoBtn: {
+    border: "1px solid rgba(220,38,38,0.16)",
+    background: "rgba(220,38,38,0.08)",
+    color: "#991b1b",
+    fontWeight: 1000,
+    padding: "8px 10px",
+    borderRadius: 999,
+    cursor: "pointer",
+  },
+  reviewPhotoBtn: {
+    border: "none",
+    background: "transparent",
+    padding: 0,
+    marginTop: 4,
+    marginBottom: 10,
+    cursor: "zoom-in",
+    width: "100%",
+    textAlign: "left",
+  },
+  reviewPhotoImg: {
+    width: "100%",
+    maxHeight: 180,
+    objectFit: "cover",
+    borderRadius: 14,
+    border: "1px solid rgba(0,0,0,0.10)",
+    background: "#0b1a10",
+    display: "block",
+  },
   addPhotoBtn: {
     border: "1px solid rgba(46,125,50,0.30)",
     background: "rgba(46,125,50,0.10)",
@@ -2066,8 +3668,17 @@ const styles = {
     cursor: "pointer",
     whiteSpace: "nowrap",
   },
-  galleryGrid: { display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 10 },
-  galleryItemBtn: { border: "none", padding: 0, background: "transparent", cursor: "pointer" },
+  galleryGrid: {
+    display: "grid",
+    gridTemplateColumns: "repeat(3, 1fr)",
+    gap: 10,
+  },
+  galleryItemBtn: {
+    border: "none",
+    padding: 0,
+    background: "transparent",
+    cursor: "pointer",
+  },
   galleryImg: {
     width: "100%",
     height: 96,
@@ -2077,7 +3688,17 @@ const styles = {
     background: "#0b1a10",
     display: "block",
   },
-
+  pendingPhotoPill: {
+    position: "absolute",
+    right: 8,
+    bottom: 8,
+    background: "rgba(0,0,0,0.72)",
+    color: "white",
+    borderRadius: 999,
+    padding: "4px 8px",
+    fontSize: 11,
+    fontWeight: 900,
+  },
   viewerOverlay: {
     position: "absolute",
     inset: 0,
@@ -2099,8 +3720,13 @@ const styles = {
     height: 44,
     cursor: "pointer",
     fontWeight: 1000,
-    fontSize: 18,
+    fontSize: 20,
     background: "rgba(255,255,255,0.92)",
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    padding: 0,
+    lineHeight: 1,
   },
   viewerControls: {
     position: "absolute",
@@ -2121,5 +3747,166 @@ const styles = {
     cursor: "pointer",
     fontWeight: 1100,
     fontSize: 18,
+  },
+  reportOverlay: {
+    position: "absolute",
+    inset: 0,
+    zIndex: 4000,
+    background: "rgba(0,0,0,0.45)",
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    padding: 16,
+  },
+  reportModal: {
+    width: "min(560px, 100%)",
+    background: "rgba(255,255,255,0.99)",
+    border: "1px solid rgba(0,0,0,0.10)",
+    borderRadius: 18,
+    boxShadow: "0 18px 48px rgba(0,0,0,0.28)",
+    padding: 16,
+    maxHeight: "90vh",
+    overflowY: "auto",
+  },
+  aboutModal: {
+    width: "min(520px, 100%)",
+    background: "rgba(255,255,255,0.99)",
+    border: "1px solid rgba(0,0,0,0.10)",
+    borderRadius: 18,
+    boxShadow: "0 18px 48px rgba(0,0,0,0.28)",
+    padding: 16,
+    maxHeight: "90vh",
+    overflowY: "auto",
+  },
+  aboutText: {
+    fontSize: 14,
+    lineHeight: 1.55,
+    color: "#0f2b16",
+    marginBottom: 14,
+  },
+  aboutLink: {
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    padding: "10px 14px",
+    borderRadius: 999,
+    textDecoration: "none",
+    fontWeight: 1000,
+    color: "white",
+    background: "#2e7d32",
+    border: "1px solid rgba(46,125,50,0.45)",
+  },
+  reportHeader: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 12,
+    marginBottom: 14,
+  },
+  reportTitle: {
+    fontSize: 18,
+    fontWeight: 1100,
+    color: "#0f2b16",
+  },
+  reportCloseBtn: {
+    border: "none",
+    background: "rgba(0,0,0,0.06)",
+    width: 40,
+    height: 40,
+    minWidth: 40,
+    borderRadius: 999,
+    cursor: "pointer",
+    fontWeight: 1000,
+    fontSize: 20,
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    padding: 0,
+    lineHeight: 1,
+  },
+  reportTargetBox: {
+    marginBottom: 14,
+    padding: "10px 12px",
+    borderRadius: 12,
+    background: "rgba(0,0,0,0.04)",
+    border: "1px solid rgba(0,0,0,0.08)",
+  },
+  reportTargetText: {
+    fontSize: 12,
+    color: "#0f2b16",
+    overflowWrap: "anywhere",
+  },
+  googleFormField: {
+    marginBottom: 16,
+  },
+  googleFormLabel: {
+    display: "block",
+    fontSize: 13,
+    fontWeight: 900,
+    color: "#0f2b16",
+    marginBottom: 8,
+  },
+  googleFormInput: {
+    width: "100%",
+    border: "none",
+    borderBottom: "2px solid rgba(0,0,0,0.12)",
+    padding: "10px 2px",
+    fontSize: 14,
+    outline: "none",
+    background: "transparent",
+    color: "#0f2b16",
+    boxSizing: "border-box",
+  },
+  googleFormTextarea: {
+    width: "100%",
+    border: "none",
+    borderBottom: "2px solid rgba(0,0,0,0.12)",
+    padding: "10px 2px",
+    fontSize: 14,
+    outline: "none",
+    resize: "vertical",
+    background: "transparent",
+    color: "#0f2b16",
+    boxSizing: "border-box",
+  },
+  reportActions: {
+    display: "flex",
+    justifyContent: "flex-end",
+    gap: 10,
+    marginTop: 12,
+    flexWrap: "wrap",
+  },
+  legendText: {
+    display: "flex",
+    flexDirection: "column",
+    gap: 14,
+    color: "#0f2b16",
+  },
+  legendItem: {
+    display: "grid",
+    gridTemplateColumns: "28px minmax(0, 1fr)",
+    gap: 12,
+    alignItems: "flex-start",
+    padding: "12px 0",
+    borderBottom: "1px solid rgba(0,0,0,0.08)",
+  },
+  legendDot: {
+    width: 22,
+    height: 22,
+    borderRadius: "50% 50% 50% 0",
+    transform: "rotate(-45deg)",
+    border: "2px solid white",
+    boxShadow: "0 3px 8px rgba(0,0,0,0.22)",
+    marginTop: 2,
+  },
+  legendTitle: {
+    fontWeight: 1100,
+    fontSize: 14,
+    marginBottom: 4,
+  },
+  legendDesc: {
+    fontSize: 13,
+    lineHeight: 1.45,
+    opacity: 0.82,
   },
 };
